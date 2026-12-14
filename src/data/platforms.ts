@@ -101,6 +101,19 @@ export const PLATFORMS: PlatformSpec[] = [
     envVars: ['GITHUB_TOKEN'],
   },
   {
+    id: 'openrouter',
+    name: 'OpenRouter Free Models',
+    role: 'Free-Tier Open-Weights LLM Cloud',
+    tierName: 'Free Models Catalog',
+    endpointBase: 'https://openrouter.ai/api/v1',
+    freeLimitsSummary: 'Select :free models (DeepSeek R1, Llama 3.3 70B, Gemini 2.5 Flash)',
+    timeoutOrSessionRule: '20 RPM / 200 RPD free tier limits',
+    resetSchedule: 'Rolling limits per key',
+    vercelIntegrationNote:
+      'Set OPENROUTER_API_KEY in Vercel. ClawMesh queries openrouter.ai/api/v1/models dynamically and routes via OpenAI SDK.',
+    envVars: ['OPENROUTER_API_KEY'],
+  },
+  {
     id: 'colab',
     name: 'Google Colab',
     role: 'On-Demand 15GB T4 Tunnel Worker',
@@ -221,6 +234,37 @@ export const MODELS: ModelSpec[] = [
     bestFor: 'Backup reasoning when NVIDIA credits low',
     streamRequiredOnVercel: true,
   },
+  // OpenRouter Free Models
+  {
+    id: 'deepseek/deepseek-r1:free',
+    label: 'DeepSeek R1 (OpenRouter Free)',
+    providerId: 'openrouter',
+    contextWindow: '64K',
+    speedNote: '~45 tok/s',
+    rateCeiling: 'Free tier limits',
+    bestFor: 'Free reasoning via OpenRouter',
+    streamRequiredOnVercel: true,
+  },
+  {
+    id: 'meta-llama/llama-3.3-70b-instruct:free',
+    label: 'Llama 3.3 70B Instruct (OpenRouter Free)',
+    providerId: 'openrouter',
+    contextWindow: '128K',
+    speedNote: '~55 tok/s',
+    rateCeiling: 'Free tier limits',
+    bestFor: 'Large open-weights model via OpenRouter',
+    streamRequiredOnVercel: true,
+  },
+  {
+    id: 'google/gemini-2.5-flash:free',
+    label: 'Gemini 2.5 Flash (OpenRouter Free)',
+    providerId: 'openrouter',
+    contextWindow: '128K',
+    speedNote: '~95 tok/s',
+    rateCeiling: 'Free tier limits',
+    bestFor: 'Fast multimodal fallback',
+    streamRequiredOnVercel: false,
+  },
   // Google Colab
   {
     id: 'qwen3.5:9b',
@@ -335,6 +379,16 @@ export const INITIAL_QUOTAS: QuotaMetric[] = [
     unit: 'hrs/wk',
     resetCadence: 'Sat 00:00 UTC',
     incrementStep: 1.0,
+  },
+  {
+    id: 'openrouter-free-reqs',
+    platformId: 'openrouter',
+    label: 'OpenRouter Free Model Requests',
+    used: 14,
+    limit: 200,
+    unit: 'req/day',
+    resetCadence: 'Daily rolling',
+    incrementStep: 10,
   },
 ];
 

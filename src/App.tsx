@@ -10,6 +10,7 @@ import {
   AlertTriangle,
   Download,
   BookOpen,
+  Sparkles,
 } from 'lucide-react';
 import {
   INITIAL_QUOTAS,
@@ -26,6 +27,7 @@ import { UsageMonitor, type NodeProbeEntry } from './components/UsageMonitor';
 import { ConfigGenerator } from './components/ConfigGenerator';
 import { LiveSandbox } from './components/LiveSandbox';
 import { SetupGuide } from './components/SetupGuide';
+import { OpenRouterModal } from './components/OpenRouterModal';
 import { generateOpenClawJson, generateVercelJson } from './utils/configGenerators';
 
 type NavTab = 'overview' | 'setup' | 'topology' | 'usage' | 'configs' | 'sandbox';
@@ -51,7 +53,7 @@ const STORAGE_KEY = 'clawmesh_state_v1';
 const DEFAULT_STATE: PersistedState = {
   primaryProvider: 'nvidia',
   primaryModel: 'nvidia/nemotron-3.5-super-vl-120b-a12b',
-  fallbackOrder: ['nvidia', 'github', 'kaggle', 'colab'],
+  fallbackOrder: ['nvidia', 'github', 'openrouter', 'kaggle', 'colab'],
   fluidCompute: true,
   autoFailoverPercent: 85,
   autoHealModel: true,
@@ -155,6 +157,7 @@ export default function App() {
   const [probing, setProbing] = useState(false);
   const [lastProbedAt, setLastProbedAt] = useState<string | null>(null);
   const [probeError, setProbeError] = useState<string | null>(null);
+  const [openRouterModalOpen, setOpenRouterModalOpen] = useState(false);
 
   useEffect(() => {
     try {
@@ -575,6 +578,15 @@ export default function App() {
           <div className="flex items-center gap-2.5 shrink-0">
             <button
               type="button"
+              onClick={() => setOpenRouterModalOpen(true)}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border border-purple-300 bg-purple-50 text-purple-900 hover:bg-purple-100 transition-colors whitespace-nowrap shrink-0 cursor-pointer shadow-sm"
+              title="OpenRouter Free Models Hub"
+            >
+              <Sparkles className="w-3.5 h-3.5 text-purple-600" />
+              OpenRouter Free Models
+            </button>
+            <button
+              type="button"
               onClick={() => void runLiveProbe()}
               disabled={probing}
               className="px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
@@ -672,6 +684,7 @@ export default function App() {
                 })
               }
               onNavigateTab={(t) => setActiveTab(t)}
+              onOpenOpenRouterModal={() => setOpenRouterModalOpen(true)}
             />
           )}
 
@@ -759,6 +772,14 @@ export default function App() {
           )}
         </main>
       </div>
+
+      <OpenRouterModal
+        isOpen={openRouterModalOpen}
+        onClose={() => setOpenRouterModalOpen(false)}
+        models={liveModels}
+        currentPrimaryModel={state.primaryModel}
+        onSelectModel={(providerId, modelId) => handleSelectModel(providerId, modelId)}
+      />
     </div>
   );
 }

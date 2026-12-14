@@ -90,6 +90,27 @@ export function SetupGuide({
       actionTab: 'configs',
     },
     {
+      id: 'step-2b-openrouter',
+      number: '2B',
+      title: 'Get Free OpenRouter API Key for Zero-Cost Models',
+      platform: 'OpenRouter · Free Tier Models (:free)',
+      duration: '1 min',
+      summary:
+        'OpenRouter provides free access to top open models including DeepSeek R1, Llama 3.3 70B, and Gemini 2.5 Flash with no billing required.',
+      instructions: [
+        'Visit openrouter.ai/keys and sign in with Google or GitHub.',
+        'Click "Create Key" with no credit card or payment method required.',
+        'Copy your sk-or-v1-... key to add to Vercel Environment Variables as OPENROUTER_API_KEY.',
+        'Browse and switch to OpenRouter models instantly via the OpenRouter Free Models modal in the top header or Model Switcher tab.',
+      ],
+      externalUrl: {
+        label: 'Get OpenRouter Free Key',
+        href: 'https://openrouter.ai/keys',
+      },
+      actionLabel: 'Test in Route Sandbox',
+      actionTab: 'sandbox',
+    },
+    {
       id: 'step-3-vercel',
       number: '03',
       title: 'Deploy OpenClaw to Vercel Free Tier (Hobby)',
@@ -101,7 +122,7 @@ export function SetupGuide({
         'Push your OpenClaw repository to GitHub with the generated vercel.json and openclaw.json at the root.',
         'Import the repo in Vercel Dashboard -> Add New Project (Hobby plan).',
         'Open Project Settings -> Functions -> Toggle "Fluid Compute" ON (raises timeout cap from 10s to 60s).',
-        'Open Project Settings -> Environment Variables and add: NVIDIA_API_KEY, GITHUB_TOKEN, OPENCLAW_GATEWAY_SECRET, and optional COLAB_TUNNEL_URL / KAGGLE_TUNNEL_URL.',
+        'Open Project Settings -> Environment Variables and add: NVIDIA_API_KEY, GITHUB_TOKEN, OPENROUTER_API_KEY, OPENCLAW_GATEWAY_SECRET, and optional COLAB_TUNNEL_URL / KAGGLE_TUNNEL_URL.',
         'Trigger a fresh Redeploy in Vercel so the new environment variables take effect.',
       ],
       codeTitle: 'vercel.json (paste at repo root)',

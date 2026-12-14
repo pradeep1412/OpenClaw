@@ -9,6 +9,7 @@ import {
   SlidersHorizontal,
   RefreshCw,
   Search,
+  Sparkles,
 } from 'lucide-react';
 import {
   MODELS,
@@ -47,6 +48,7 @@ interface OverviewRouterProps {
   onChangeAutoSyncMinutes: (mins: number) => void;
   onToggleAutoHeal: () => void;
   onNavigateTab: (tab: 'setup' | 'topology' | 'usage' | 'configs' | 'sandbox') => void;
+  onOpenOpenRouterModal?: () => void;
 }
 
 const PROVIDER_LABELS: Record<InferenceProviderId, string> = {
@@ -77,6 +79,7 @@ export function OverviewRouter({
   onChangeAutoSyncMinutes,
   onToggleAutoHeal,
   onNavigateTab,
+  onOpenOpenRouterModal,
 }: OverviewRouterProps) {
   const [providerFilter, setProviderFilter] = useState<'all' | InferenceProviderId>('all');
   const [searchQuery, setSearchQuery] = useState('');
@@ -360,6 +363,18 @@ export function OverviewRouter({
                 <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
                 {syncing ? 'Syncing...' : 'Sync Catalogs'}
               </button>
+
+              {onOpenOpenRouterModal && (
+                <button
+                  type="button"
+                  onClick={onOpenOpenRouterModal}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-purple-300 bg-purple-50 text-purple-900 hover:bg-purple-100 transition-colors whitespace-nowrap shrink-0 cursor-pointer shadow-sm"
+                  title="OpenRouter Free Tier Models Hub"
+                >
+                  <Sparkles className="w-3.5 h-3.5 text-purple-600" />
+                  OpenRouter Free Hub
+                </button>
+              )}
             </div>
           </div>
 
@@ -428,6 +443,26 @@ export function OverviewRouter({
               ))}
             </div>
           </div>
+
+          {providerFilter === 'openrouter' && (
+            <div className="mt-3 p-3.5 bg-gradient-to-r from-purple-50 via-slate-50 to-indigo-50 border border-purple-200 rounded-lg flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-purple-950">
+              <div className="flex items-center gap-2">
+                <Sparkles className="w-4 h-4 text-purple-600 shrink-0" />
+                <span>
+                  <strong>OpenRouter Free Tier:</strong> Zero-cost open-weights models (DeepSeek R1, Llama 3.3 70B, Gemini 2.5 Flash) ready for OpenClaw with no card required.
+                </span>
+              </div>
+              {onOpenOpenRouterModal && (
+                <button
+                  type="button"
+                  onClick={onOpenOpenRouterModal}
+                  className="px-3 py-1.5 bg-purple-600 hover:bg-purple-700 text-white font-medium rounded-md shadow-sm whitespace-nowrap shrink-0 transition-colors cursor-pointer"
+                >
+                  Explore Free Models Modal
+                </button>
+              )}
+            </div>
+          )}
         </div>
 
         <div className="divide-y divide-slate-200">
