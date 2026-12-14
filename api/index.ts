@@ -1,4 +1,4 @@
-import express, { type Request, type Response } from 'express';
+import type { IncomingMessage, ServerResponse } from 'node:http';
 
 export interface RoutingState {
   primaryProvider: string;
@@ -47,7 +47,7 @@ export interface ProviderSyncResult {
 
 const modelHealthMap = new Map<string, ModelHealthEntry>();
 
-let activeRouting: RoutingState = {
+const activeRouting: RoutingState = {
   primaryProvider: 'nvidia',
   primaryModel: 'nvidia/nemotron-3.5-super-vl-120b-a12b',
   fallbackOrder: ['nvidia', 'github', 'kaggle', 'colab'],
@@ -288,7 +288,6 @@ async function fetchTunnelModels(
     headers.Authorization = `Bearer ${process.env.TUNNEL_BEARER_TOKEN}`;
   }
 
-  // Try OpenAI-compatible /models first, then Ollama native /api/tags
   try {
     const { res } = await timedFetch(`${trimmed}/models`, { headers }, 5500);
     if (res.ok) {
@@ -364,7 +363,6 @@ async function syncAllProviderModels(options: {
     kaggle: { providerId: 'kaggle', status: 'fallback_seed', count: 0, lastSyncedAt: now, addedIds: [], removedIds: [], detail: '' },
   };
 
-  // 1. NVIDIA NIM live catalog
   let nvidiaModels = SEED_MODELS.nvidia;
   if (process.env.NVIDIA_API_KEY) {
     try {
@@ -453,7 +451,6 @@ async function syncAllProviderModels(options: {
     };
   }
 
-  // 2. GitHub Models live catalog
   let githubModels = SEED_MODELS.github;
   if (process.env.GITHUB_TOKEN) {
     let ghSynced = false;
@@ -547,7 +544,6 @@ async function syncAllProviderModels(options: {
     };
   }
 
-  // 3 & 4. Colab & Kaggle live tunnel discovery
   const colabRes = await fetchTunnelModels(
     'colab',
     options.colabTunnelUrl ?? activeRouting.colabTunnelHost ?? process.env.COLAB_TUNNEL_URL ?? ''
@@ -590,14 +586,12 @@ async function syncAllProviderModels(options: {
     };
   });
 
-  // Sort known-unhealthy models below healthy/untested models within each provider
   cachedModels.sort((a, b) => {
     if (a.providerId !== b.providerId) return 0;
     const rank = (h?: string) => (h === 'healthy' ? 0 : h === 'untested' ? 1 : 2);
     return rank(a.healthStatus) - rank(b.healthStatus);
   });
 
-  // Auto-heal active model if removed/retired or known unhealthy from a live-synced provider
   let healed: { previousModel: string; nextProvider: string; nextModel: string } | null = null;
   const shouldHeal = options.autoHeal ?? activeRouting.autoHealModel;
   if (shouldHeal) {
@@ -608,10 +602,7 @@ async function syncAllProviderModels(options: {
     const activeMissing = !activeObj;
     const activeUnhealthy = activeObj?.healthStatus === 'unhealthy';
 
-    if (
-      (provSync?.status === 'live_synced' && activeMissing) ||
-      activeUnhealthy
-    ) {
+    if ((provSync?.status === 'live_synced' && activeMissing) || activeUnhealthy) {
       const replacement = provModels.find((m) => m.healthStatus !== 'unhealthy') || provModels[0];
       if (replacement && replacement.id !== activeRouting.primaryModel) {
         const prevModel = activeRouting.primaryModel;
@@ -624,7 +615,6 @@ async function syncAllProviderModels(options: {
         };
       }
     } else if (provSync?.status === 'unreachable' && (activeProv === 'colab' || activeProv === 'kaggle')) {
-      // If active tunnel notebook went to sleep, step to first live-synced cloud provider
       const healthyFallback = activeRouting.fallbackOrder.find((p) => {
         const ps = syncResults[p as 'nvidia' | 'github' | 'colab' | 'kaggle'];
         return p !== activeProv && ps?.status === 'live_synced';
@@ -805,7 +795,6 @@ async function callUpstreamChatStreaming(params: {
       return { ok: true, httpStatus: 200, latencyMs, text: finalOutput };
     }
 
-    // Standard JSON fallback
     const text = await upstreamRes.text();
     const latencyMs = Date.now() - start;
     let parsedContent = text;
@@ -857,400 +846,535 @@ async function callUpstreamChatStreaming(params: {
   }
 }
 
-export function createApiApp() {
-  const app = express();
-  app.use(express.json({ limit: '512kb' }));
+type ApiRequest = IncomingMessage & { body?: unknown };
 
-  app.get('/api/health', (_req: Request, res: Response) => {
-    res.json({ ok: true, service: 'clawmesh-control-plane', timestamp: new Date().toISOString() });
-  });
+function sendJson(res: ServerResponse, statusCode: number, data: unknown, extraHeaders: Record<string, string> = {}) {
+  res.statusCode = statusCode;
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-store, no-transform');
+  for (const [k, v] of Object.entries(extraHeaders)) {
+    res.setHeader(k, v);
+  }
+  res.end(JSON.stringify(data));
+}
 
-  // Safely report which server environment variables exist without exposing secrets
-  app.get('/api/env-status', (_req: Request, res: Response) => {
-    res.json({
-      nvidiaConfigured: Boolean(process.env.NVIDIA_API_KEY),
-      githubConfigured: Boolean(process.env.GITHUB_TOKEN),
-      vercelConfigured: Boolean(process.env.VERCEL_TOKEN),
-      colabConfigured: Boolean(process.env.COLAB_TUNNEL_URL || activeRouting.colabTunnelHost),
-      kaggleConfigured: Boolean(process.env.KAGGLE_TUNNEL_URL || activeRouting.kaggleTunnelHost),
-      openclawSecretConfigured: Boolean(process.env.OPENCLAW_GATEWAY_SECRET),
-    });
-  });
-
-  app.get('/api/routing', (_req: Request, res: Response) => {
-    res.json(activeRouting);
-  });
-
-  app.post('/api/routing', (req: Request, res: Response) => {
-    const body = (req.body || {}) as Partial<RoutingState>;
-    if (body.primaryProvider && typeof body.primaryProvider === 'string') {
-      activeRouting.primaryProvider = body.primaryProvider;
-    }
-    if (body.primaryModel && typeof body.primaryModel === 'string') {
-      activeRouting.primaryModel = body.primaryModel;
-    }
-    if (Array.isArray(body.fallbackOrder) && body.fallbackOrder.every((x) => typeof x === 'string')) {
-      activeRouting.fallbackOrder = body.fallbackOrder;
-    }
-    if (typeof body.fluidCompute === 'boolean') {
-      activeRouting.fluidCompute = body.fluidCompute;
-    }
-    if (typeof body.autoFailoverPercent === 'number' && body.autoFailoverPercent >= 50 && body.autoFailoverPercent <= 99) {
-      activeRouting.autoFailoverPercent = body.autoFailoverPercent;
-    }
-    if (typeof body.autoHealModel === 'boolean') {
-      activeRouting.autoHealModel = body.autoHealModel;
-    }
-    if (typeof body.autoSyncMinutes === 'number' && body.autoSyncMinutes >= 0 && body.autoSyncMinutes <= 1440) {
-      activeRouting.autoSyncMinutes = body.autoSyncMinutes;
-    }
-    if (typeof body.colabTunnelHost === 'string') {
-      activeRouting.colabTunnelHost = body.colabTunnelHost.trim();
-    }
-    if (typeof body.kaggleTunnelHost === 'string') {
-      activeRouting.kaggleTunnelHost = body.kaggleTunnelHost.trim();
-    }
-    activeRouting.updatedAt = new Date().toISOString();
-    res.json(activeRouting);
-  });
-
-  // Dynamic live model catalog sync across NVIDIA NIM, GitHub Models, Colab, and Kaggle
-  app.get('/api/models/sync', async (req: Request, res: Response) => {
-    const autoHeal = req.query.autoHeal === 'false' ? false : undefined;
-    const payload = await syncAllProviderModels({ autoHeal });
-    res.json(payload);
-  });
-
-  app.post('/api/models/sync', async (req: Request, res: Response) => {
-    const body = (req.body || {}) as {
-      colabTunnelUrl?: string;
-      kaggleTunnelUrl?: string;
-      autoHeal?: boolean;
-    };
-    if (typeof body.colabTunnelUrl === 'string') {
-      activeRouting.colabTunnelHost = body.colabTunnelUrl.trim();
-    }
-    if (typeof body.kaggleTunnelUrl === 'string') {
-      activeRouting.kaggleTunnelHost = body.kaggleTunnelUrl.trim();
-    }
-    const payload = await syncAllProviderModels({
-      colabTunnelUrl: body.colabTunnelUrl,
-      kaggleTunnelUrl: body.kaggleTunnelUrl,
-      autoHeal: body.autoHeal ?? (req.query.autoHeal === 'true' ? true : undefined),
-    });
-    res.json(payload);
-  });
-
-  // Zero-touch webhook for Colab & Kaggle notebooks to auto-register their Cloudflare tunnel URL on startup
-  app.post('/api/tunnel/register', async (req: Request, res: Response) => {
-    if (process.env.OPENCLAW_GATEWAY_SECRET) {
-      const auth = req.headers.authorization || '';
-      if (auth !== `Bearer ${process.env.OPENCLAW_GATEWAY_SECRET}`) {
-        res.status(401).json({ error: 'Invalid OPENCLAW_GATEWAY_SECRET bearer token.' });
-        return;
+async function readJsonBody(req: ApiRequest): Promise<Record<string, unknown>> {
+  if (req.body !== undefined) {
+    if (typeof req.body === 'string') {
+      try {
+        const parsed = JSON.parse(req.body);
+        return typeof parsed === 'object' && parsed !== null ? (parsed as Record<string, unknown>) : {};
+      } catch {
+        return {};
       }
     }
-
-    const body = (req.body || {}) as {
-      provider?: 'colab' | 'kaggle';
-      tunnelUrl?: string;
-      activate?: boolean;
-    };
-
-    if (body.provider !== 'colab' && body.provider !== 'kaggle') {
-      res.status(400).json({ error: 'provider must be "colab" or "kaggle".' });
-      return;
+    if (typeof req.body === 'object' && req.body !== null) {
+      return req.body as Record<string, unknown>;
     }
-    if (!body.tunnelUrl || !isSafePublicHttpsUrl(body.tunnelUrl.trim())) {
-      res.status(400).json({ error: 'tunnelUrl must be a valid public https:// URL.' });
+  }
+  if (req.readableEnded) return {};
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = typeof chunk === 'string' ? Buffer.from(chunk) : Buffer.from(chunk);
+    total += buf.length;
+    if (total > 512 * 1024) break;
+    chunks.push(buf);
+  }
+  const raw = Buffer.concat(chunks).toString('utf8').trim();
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    return typeof parsed === 'object' && parsed !== null ? (parsed as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
+}
+
+export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pathnameOverride?: string) {
+  const method = (req.method || 'GET').toUpperCase();
+  const parsedUrl = new URL(req.url || '/', 'http://localhost');
+  const rawPath = pathnameOverride || parsedUrl.searchParams.get('__path') || parsedUrl.pathname;
+  const pathname = rawPath.replace(/\/+$/, '') || '/';
+
+  try {
+    if (method === 'OPTIONS') {
+      res.statusCode = 204;
+      res.end();
       return;
     }
 
-    const cleanUrl = body.tunnelUrl.trim().replace(/\/+$/, '');
-    const normalizedV1 = cleanUrl.endsWith('/v1') ? cleanUrl : `${cleanUrl}/v1`;
-    if (body.provider === 'colab') {
-      activeRouting.colabTunnelHost = normalizedV1;
-    } else {
-      activeRouting.kaggleTunnelHost = normalizedV1;
-    }
-
-    const syncResult = await syncAllProviderModels();
-    if (body.activate) {
-      const discovered = syncResult.models.find((m) => m.providerId === body.provider);
-      if (discovered) {
-        activeRouting.primaryProvider = body.provider;
-        activeRouting.primaryModel = discovered.id;
-      }
-    }
-    activeRouting.updatedAt = new Date().toISOString();
-
-    res.json({
-      registered: body.provider,
-      tunnelUrl: normalizedV1,
-      routing: activeRouting,
-      discoveredCount: syncResult.models.filter((m) => m.providerId === body.provider).length,
-    });
-  });
-
-  // Live probe endpoint for platform connectivity and real GitHub rate-limit telemetry
-  app.post('/api/probe', async (req: Request, res: Response) => {
-    const body = (req.body || {}) as {
-      colabTunnelUrl?: string;
-      kaggleTunnelUrl?: string;
-    };
-
-    const results: Record<
-      string,
-      {
-        status: 'reachable' | 'auth_missing' | 'unreachable' | 'unconfigured';
-        latencyMs: number | null;
-        detail: string;
-        rateLimit?: { remaining: number; limit: number; resetAt: string };
-      }
-    > = {};
-
-    // 1. GitHub API rate_limit (real probe, works with or without GITHUB_TOKEN)
-    try {
-      const headers: Record<string, string> = {
-        Accept: 'application/vnd.github+json',
-        'User-Agent': 'ClawMesh-Control-Plane',
-      };
-      if (process.env.GITHUB_TOKEN) {
-        headers.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
-      }
-      const { res: ghRes, latencyMs } = await timedFetch('https://api.github.com/rate_limit', { headers });
-      if (ghRes.ok) {
-        const data = (await ghRes.json()) as {
-          resources?: { core?: { remaining: number; limit: number; reset: number } };
-        };
-        const core = data.resources?.core;
-        results.github = {
-          status: process.env.GITHUB_TOKEN ? 'reachable' : 'auth_missing',
-          latencyMs,
-          detail: process.env.GITHUB_TOKEN
-            ? 'Authenticated via GITHUB_TOKEN (5,000 req/hr core)'
-            : 'Public probe succeeded (60 req/hr). Set GITHUB_TOKEN in Vercel env for GitHub Models.',
-          rateLimit: core
-            ? {
-                remaining: core.remaining,
-                limit: core.limit,
-                resetAt: new Date(core.reset * 1000).toISOString(),
-              }
-            : undefined,
-        };
-      } else {
-        results.github = {
-          status: 'unreachable',
-          latencyMs,
-          detail: `GitHub API returned HTTP ${ghRes.status}`,
-        };
-      }
-    } catch {
-      results.github = {
-        status: 'unreachable',
-        latencyMs: null,
-        detail: 'Could not reach api.github.com within 6s timeout.',
-      };
-    }
-
-    // 2. NVIDIA NIM probe
-    if (process.env.NVIDIA_API_KEY) {
-      try {
-        const { res: nvRes, latencyMs } = await timedFetch('https://integrate.api.nvidia.com/v1/models', {
-          headers: { Authorization: `Bearer ${process.env.NVIDIA_API_KEY}` },
-        });
-        results.nvidia = {
-          status: nvRes.ok ? 'reachable' : 'unreachable',
-          latencyMs,
-          detail: nvRes.ok
-            ? 'NVIDIA NIM /v1/models authenticated (40 RPM free tier active).'
-            : `NVIDIA NIM returned HTTP ${nvRes.status}. Verify NVIDIA_API_KEY.`,
-        };
-      } catch {
-        results.nvidia = {
-          status: 'unreachable',
-          latencyMs: null,
-          detail: 'Timeout connecting to integrate.api.nvidia.com.',
-        };
-      }
-    } else {
-      results.nvidia = {
-        status: 'auth_missing',
-        latencyMs: null,
-        detail: 'Set NVIDIA_API_KEY in server / Vercel Environment Variables to probe NIM.',
-      };
-    }
-
-    // 3. Vercel API probe
-    if (process.env.VERCEL_TOKEN) {
-      try {
-        const { res: vcRes, latencyMs } = await timedFetch('https://api.vercel.com/v2/user', {
-          headers: { Authorization: `Bearer ${process.env.VERCEL_TOKEN}` },
-        });
-        results.vercel = {
-          status: vcRes.ok ? 'reachable' : 'unreachable',
-          latencyMs,
-          detail: vcRes.ok
-            ? 'Vercel Hobby account token verified.'
-            : `Vercel API returned HTTP ${vcRes.status}.`,
-        };
-      } catch {
-        results.vercel = {
-          status: 'unreachable',
-          latencyMs: null,
-          detail: 'Timeout reaching api.vercel.com.',
-        };
-      }
-    } else {
-      results.vercel = {
-        status: 'auth_missing',
-        latencyMs: null,
-        detail: 'Optional: set VERCEL_TOKEN in env to query live Hobby bandwidth.',
-      };
-    }
-
-    // 4. Colab Tunnel probe
-    const colabUrl = (body.colabTunnelUrl || activeRouting.colabTunnelHost || process.env.COLAB_TUNNEL_URL || '').trim();
-    if (!colabUrl) {
-      results.colab = {
-        status: 'unconfigured',
-        latencyMs: null,
-        detail: 'No Colab Cloudflare tunnel URL configured yet.',
-      };
-    } else if (!isSafePublicHttpsUrl(colabUrl)) {
-      results.colab = {
-        status: 'unreachable',
-        latencyMs: null,
-        detail: 'Tunnel URL must be a valid public https:// endpoint.',
-      };
-    } else {
-      try {
-        const target = `${colabUrl.replace(/\/+$/, '')}/models`;
-        const { res: colabRes, latencyMs } = await timedFetch(target, {
-          headers: process.env.TUNNEL_BEARER_TOKEN
-            ? { Authorization: `Bearer ${process.env.TUNNEL_BEARER_TOKEN}` }
-            : {},
-        });
-        results.colab = {
-          status: colabRes.ok ? 'reachable' : 'unreachable',
-          latencyMs,
-          detail: colabRes.ok
-            ? 'Colab tunnel /models responded.'
-            : `Colab tunnel returned HTTP ${colabRes.status} (session may be asleep).`,
-        };
-      } catch {
-        results.colab = {
-          status: 'unreachable',
-          latencyMs: null,
-          detail: 'Colab tunnel unreachable (notebook offline or timed out).',
-        };
-      }
-    }
-
-    // 5. Kaggle Tunnel probe
-    const kaggleUrl = (body.kaggleTunnelUrl || activeRouting.kaggleTunnelHost || process.env.KAGGLE_TUNNEL_URL || '').trim();
-    if (!kaggleUrl) {
-      results.kaggle = {
-        status: 'unconfigured',
-        latencyMs: null,
-        detail: 'No Kaggle Cloudflare tunnel URL configured yet.',
-      };
-    } else if (!isSafePublicHttpsUrl(kaggleUrl)) {
-      results.kaggle = {
-        status: 'unreachable',
-        latencyMs: null,
-        detail: 'Tunnel URL must be a valid public https:// endpoint.',
-      };
-    } else {
-      try {
-        const target = `${kaggleUrl.replace(/\/+$/, '')}/models`;
-        const { res: kagRes, latencyMs } = await timedFetch(target, {
-          headers: process.env.TUNNEL_BEARER_TOKEN
-            ? { Authorization: `Bearer ${process.env.TUNNEL_BEARER_TOKEN}` }
-            : {},
-        });
-        results.kaggle = {
-          status: kagRes.ok ? 'reachable' : 'unreachable',
-          latencyMs,
-          detail: kagRes.ok
-            ? 'Kaggle 2xT4 tunnel /models responded.'
-            : `Kaggle tunnel returned HTTP ${kagRes.status} (notebook may be idle).`,
-        };
-      } catch {
-        results.kaggle = {
-          status: 'unreachable',
-          latencyMs: null,
-          detail: 'Kaggle tunnel unreachable (notebook offline or timed out).',
-        };
-      }
-    }
-
-    res.json({ probedAt: new Date().toISOString(), results });
-  });
-
-  // OpenClaw route simulator & live streaming proxy test with optional auto-fallback
-  app.post('/api/openclaw/simulate', async (req: Request, res: Response) => {
-    const body = (req.body || {}) as {
-      prompt?: string;
-      providerId?: string;
-      modelId?: string;
-      fluidCompute?: boolean;
-      tunnelUrl?: string;
-      autoFallback?: boolean;
-    };
-
-    const prompt = typeof body.prompt === 'string' && body.prompt.trim()
-      ? body.prompt.trim().slice(0, 2000)
-      : 'Summarize the active OpenClaw routing path in two concise sentences.';
-    const providerId = body.providerId || activeRouting.primaryProvider;
-    const modelId = body.modelId || activeRouting.primaryModel;
-    const timeoutBudgetMs = body.fluidCompute !== false ? 60000 : 10000;
-    const allowAutoFallback = body.autoFallback !== false;
-
-    const target = resolveProviderTarget(providerId, body.tunnelUrl);
-
-    const requestPayload = {
-      model: modelId,
-      messages: [
-        { role: 'system', content: 'You are OpenClaw routed through Vercel Free Tier.' },
-        { role: 'user', content: prompt },
-      ],
-      max_tokens: 600,
-      temperature: 0.2,
-      stream: true,
-    };
-
-    if (!target.configured) {
-      res.json({
-        mode: 'dry_run',
-        httpStatus: null,
-        latencyMs: null,
-        timeoutBudgetMs,
-        withinVercelLimit: true,
-        providerId,
-        modelId,
-        endpoint: target.endpoint,
-        authEnvName: target.authEnvName,
-        fallbackChain: activeRouting.fallbackOrder.filter((p) => p !== providerId),
-        requestPayload,
-        responsePreview: `Dry-run validated. Add ${target.authEnvName} to your server or Vercel Environment Variables to execute live completions against ${target.endpoint}.`,
+    if (method === 'GET' && pathname === '/api/health') {
+      sendJson(res, 200, {
+        ok: true,
+        service: 'clawmesh-control-plane',
+        timestamp: new Date().toISOString(),
       });
       return;
     }
 
-    const primaryTimeout = Math.min(timeoutBudgetMs, 18000);
-    const firstAttempt = await callUpstreamChatStreaming({
-      providerId,
-      modelId,
-      endpoint: target.endpoint,
-      token: target.token,
-      prompt,
-      timeoutMs: primaryTimeout,
-    });
+    if (method === 'GET' && pathname === '/api/env-status') {
+      sendJson(res, 200, {
+        nvidiaConfigured: Boolean(process.env.NVIDIA_API_KEY),
+        githubConfigured: Boolean(process.env.GITHUB_TOKEN),
+        vercelConfigured: Boolean(process.env.VERCEL_TOKEN),
+        colabConfigured: Boolean(process.env.COLAB_TUNNEL_URL || activeRouting.colabTunnelHost),
+        kaggleConfigured: Boolean(process.env.KAGGLE_TUNNEL_URL || activeRouting.kaggleTunnelHost),
+        openclawSecretConfigured: Boolean(process.env.OPENCLAW_GATEWAY_SECRET),
+      });
+      return;
+    }
 
-    if (firstAttempt.ok) {
-      res.json({
-        mode: 'live_success',
+    if (pathname === '/api/routing') {
+      if (method === 'GET') {
+        sendJson(res, 200, activeRouting);
+        return;
+      }
+      if (method === 'POST') {
+        const body = (await readJsonBody(req)) as Partial<RoutingState>;
+        if (body.primaryProvider && typeof body.primaryProvider === 'string') {
+          activeRouting.primaryProvider = body.primaryProvider;
+        }
+        if (body.primaryModel && typeof body.primaryModel === 'string') {
+          activeRouting.primaryModel = body.primaryModel;
+        }
+        if (Array.isArray(body.fallbackOrder) && body.fallbackOrder.every((x) => typeof x === 'string')) {
+          activeRouting.fallbackOrder = body.fallbackOrder;
+        }
+        if (typeof body.fluidCompute === 'boolean') {
+          activeRouting.fluidCompute = body.fluidCompute;
+        }
+        if (typeof body.autoFailoverPercent === 'number' && body.autoFailoverPercent >= 50 && body.autoFailoverPercent <= 99) {
+          activeRouting.autoFailoverPercent = body.autoFailoverPercent;
+        }
+        if (typeof body.autoHealModel === 'boolean') {
+          activeRouting.autoHealModel = body.autoHealModel;
+        }
+        if (typeof body.autoSyncMinutes === 'number' && body.autoSyncMinutes >= 0 && body.autoSyncMinutes <= 1440) {
+          activeRouting.autoSyncMinutes = body.autoSyncMinutes;
+        }
+        if (typeof body.colabTunnelHost === 'string') {
+          activeRouting.colabTunnelHost = body.colabTunnelHost.trim();
+        }
+        if (typeof body.kaggleTunnelHost === 'string') {
+          activeRouting.kaggleTunnelHost = body.kaggleTunnelHost.trim();
+        }
+        activeRouting.updatedAt = new Date().toISOString();
+        sendJson(res, 200, activeRouting);
+        return;
+      }
+    }
+
+    if (pathname === '/api/models/sync') {
+      if (method === 'GET') {
+        const autoHealParam = parsedUrl.searchParams.get('autoHeal');
+        const autoHeal = autoHealParam === 'false' ? false : undefined;
+        const payload = await syncAllProviderModels({ autoHeal });
+        sendJson(res, 200, payload);
+        return;
+      }
+      if (method === 'POST') {
+        const body = (await readJsonBody(req)) as {
+          colabTunnelUrl?: string;
+          kaggleTunnelUrl?: string;
+          autoHeal?: boolean;
+        };
+        if (typeof body.colabTunnelUrl === 'string') {
+          activeRouting.colabTunnelHost = body.colabTunnelUrl.trim();
+        }
+        if (typeof body.kaggleTunnelUrl === 'string') {
+          activeRouting.kaggleTunnelHost = body.kaggleTunnelUrl.trim();
+        }
+        const autoHealQuery = parsedUrl.searchParams.get('autoHeal');
+        const payload = await syncAllProviderModels({
+          colabTunnelUrl: body.colabTunnelUrl,
+          kaggleTunnelUrl: body.kaggleTunnelUrl,
+          autoHeal: body.autoHeal ?? (autoHealQuery === 'true' ? true : undefined),
+        });
+        sendJson(res, 200, payload);
+        return;
+      }
+    }
+
+    if (method === 'POST' && pathname === '/api/tunnel/register') {
+      if (process.env.OPENCLAW_GATEWAY_SECRET) {
+        const auth = String(req.headers.authorization || '');
+        if (auth !== `Bearer ${process.env.OPENCLAW_GATEWAY_SECRET}`) {
+          sendJson(res, 401, { error: 'Invalid OPENCLAW_GATEWAY_SECRET bearer token.' });
+          return;
+        }
+      }
+
+      const body = (await readJsonBody(req)) as {
+        provider?: 'colab' | 'kaggle';
+        tunnelUrl?: string;
+        activate?: boolean;
+      };
+
+      if (body.provider !== 'colab' && body.provider !== 'kaggle') {
+        sendJson(res, 400, { error: 'provider must be "colab" or "kaggle".' });
+        return;
+      }
+      if (!body.tunnelUrl || !isSafePublicHttpsUrl(body.tunnelUrl.trim())) {
+        sendJson(res, 400, { error: 'tunnelUrl must be a valid public https:// URL.' });
+        return;
+      }
+
+      const cleanUrl = body.tunnelUrl.trim().replace(/\/+$/, '');
+      const normalizedV1 = cleanUrl.endsWith('/v1') ? cleanUrl : `${cleanUrl}/v1`;
+      if (body.provider === 'colab') {
+        activeRouting.colabTunnelHost = normalizedV1;
+      } else {
+        activeRouting.kaggleTunnelHost = normalizedV1;
+      }
+
+      const syncResult = await syncAllProviderModels();
+      if (body.activate) {
+        const discovered = syncResult.models.find((m) => m.providerId === body.provider);
+        if (discovered) {
+          activeRouting.primaryProvider = body.provider;
+          activeRouting.primaryModel = discovered.id;
+        }
+      }
+      activeRouting.updatedAt = new Date().toISOString();
+
+      sendJson(res, 200, {
+        registered: body.provider,
+        tunnelUrl: normalizedV1,
+        routing: activeRouting,
+        discoveredCount: syncResult.models.filter((m) => m.providerId === body.provider).length,
+      });
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/probe') {
+      const body = (await readJsonBody(req)) as {
+        colabTunnelUrl?: string;
+        kaggleTunnelUrl?: string;
+      };
+
+      const results: Record<
+        string,
+        {
+          status: 'reachable' | 'auth_missing' | 'unreachable' | 'unconfigured';
+          latencyMs: number | null;
+          detail: string;
+          rateLimit?: { remaining: number; limit: number; resetAt: string };
+        }
+      > = {};
+
+      try {
+        const headers: Record<string, string> = {
+          Accept: 'application/vnd.github+json',
+          'User-Agent': 'ClawMesh-Control-Plane',
+        };
+        if (process.env.GITHUB_TOKEN) {
+          headers.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
+        }
+        const { res: ghRes, latencyMs } = await timedFetch('https://api.github.com/rate_limit', { headers });
+        if (ghRes.ok) {
+          const data = (await ghRes.json()) as {
+            resources?: { core?: { remaining: number; limit: number; reset: number } };
+          };
+          const core = data.resources?.core;
+          results.github = {
+            status: process.env.GITHUB_TOKEN ? 'reachable' : 'auth_missing',
+            latencyMs,
+            detail: process.env.GITHUB_TOKEN
+              ? 'Authenticated via GITHUB_TOKEN (5,000 req/hr core)'
+              : 'Public probe succeeded (60 req/hr). Set GITHUB_TOKEN in Vercel env for GitHub Models.',
+            rateLimit: core
+              ? {
+                  remaining: core.remaining,
+                  limit: core.limit,
+                  resetAt: new Date(core.reset * 1000).toISOString(),
+                }
+              : undefined,
+          };
+        } else {
+          results.github = {
+            status: 'unreachable',
+            latencyMs,
+            detail: `GitHub API returned HTTP ${ghRes.status}`,
+          };
+        }
+      } catch {
+        results.github = {
+          status: 'unreachable',
+          latencyMs: null,
+          detail: 'Could not reach api.github.com within 6s timeout.',
+        };
+      }
+
+      if (process.env.NVIDIA_API_KEY) {
+        try {
+          const { res: nvRes, latencyMs } = await timedFetch('https://integrate.api.nvidia.com/v1/models', {
+            headers: { Authorization: `Bearer ${process.env.NVIDIA_API_KEY}` },
+          });
+          results.nvidia = {
+            status: nvRes.ok ? 'reachable' : 'unreachable',
+            latencyMs,
+            detail: nvRes.ok
+              ? 'NVIDIA NIM /v1/models authenticated (40 RPM free tier active).'
+              : `NVIDIA NIM returned HTTP ${nvRes.status}. Verify NVIDIA_API_KEY.`,
+          };
+        } catch {
+          results.nvidia = {
+            status: 'unreachable',
+            latencyMs: null,
+            detail: 'Timeout connecting to integrate.api.nvidia.com.',
+          };
+        }
+      } else {
+        results.nvidia = {
+          status: 'auth_missing',
+          latencyMs: null,
+          detail: 'Set NVIDIA_API_KEY in server / Vercel Environment Variables to probe NIM.',
+        };
+      }
+
+      if (process.env.VERCEL_TOKEN) {
+        try {
+          const { res: vcRes, latencyMs } = await timedFetch('https://api.vercel.com/v2/user', {
+            headers: { Authorization: `Bearer ${process.env.VERCEL_TOKEN}` },
+          });
+          results.vercel = {
+            status: vcRes.ok ? 'reachable' : 'unreachable',
+            latencyMs,
+            detail: vcRes.ok
+              ? 'Vercel Hobby account token verified.'
+              : `Vercel API returned HTTP ${vcRes.status}.`,
+          };
+        } catch {
+          results.vercel = {
+            status: 'unreachable',
+            latencyMs: null,
+            detail: 'Timeout reaching api.vercel.com.',
+          };
+        }
+      } else {
+        results.vercel = {
+          status: 'auth_missing',
+          latencyMs: null,
+          detail: 'Optional: set VERCEL_TOKEN in env to query live Hobby bandwidth.',
+        };
+      }
+
+      const colabUrl = (body.colabTunnelUrl || activeRouting.colabTunnelHost || process.env.COLAB_TUNNEL_URL || '').trim();
+      if (!colabUrl) {
+        results.colab = {
+          status: 'unconfigured',
+          latencyMs: null,
+          detail: 'No Colab Cloudflare tunnel URL configured yet.',
+        };
+      } else if (!isSafePublicHttpsUrl(colabUrl)) {
+        results.colab = {
+          status: 'unreachable',
+          latencyMs: null,
+          detail: 'Tunnel URL must be a valid public https:// endpoint.',
+        };
+      } else {
+        try {
+          const target = `${colabUrl.replace(/\/+$/, '')}/models`;
+          const { res: colabRes, latencyMs } = await timedFetch(target, {
+            headers: process.env.TUNNEL_BEARER_TOKEN
+              ? { Authorization: `Bearer ${process.env.TUNNEL_BEARER_TOKEN}` }
+              : {},
+          });
+          results.colab = {
+            status: colabRes.ok ? 'reachable' : 'unreachable',
+            latencyMs,
+            detail: colabRes.ok
+              ? 'Colab tunnel /models responded.'
+              : `Colab tunnel returned HTTP ${colabRes.status} (session may be asleep).`,
+          };
+        } catch {
+          results.colab = {
+            status: 'unreachable',
+            latencyMs: null,
+            detail: 'Colab tunnel unreachable (notebook offline or timed out).',
+          };
+        }
+      }
+
+      const kaggleUrl = (body.kaggleTunnelUrl || activeRouting.kaggleTunnelHost || process.env.KAGGLE_TUNNEL_URL || '').trim();
+      if (!kaggleUrl) {
+        results.kaggle = {
+          status: 'unconfigured',
+          latencyMs: null,
+          detail: 'No Kaggle Cloudflare tunnel URL configured yet.',
+        };
+      } else if (!isSafePublicHttpsUrl(kaggleUrl)) {
+        results.kaggle = {
+          status: 'unreachable',
+          latencyMs: null,
+          detail: 'Tunnel URL must be a valid public https:// endpoint.',
+        };
+      } else {
+        try {
+          const target = `${kaggleUrl.replace(/\/+$/, '')}/models`;
+          const { res: kagRes, latencyMs } = await timedFetch(target, {
+            headers: process.env.TUNNEL_BEARER_TOKEN
+              ? { Authorization: `Bearer ${process.env.TUNNEL_BEARER_TOKEN}` }
+              : {},
+          });
+          results.kaggle = {
+            status: kagRes.ok ? 'reachable' : 'unreachable',
+            latencyMs,
+            detail: kagRes.ok
+              ? 'Kaggle 2xT4 tunnel /models responded.'
+              : `Kaggle tunnel returned HTTP ${kagRes.status} (notebook may be idle).`,
+          };
+        } catch {
+          results.kaggle = {
+            status: 'unreachable',
+            latencyMs: null,
+            detail: 'Kaggle tunnel unreachable (notebook offline or timed out).',
+          };
+        }
+      }
+
+      sendJson(res, 200, { probedAt: new Date().toISOString(), results });
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/openclaw/simulate') {
+      const body = (await readJsonBody(req)) as {
+        prompt?: string;
+        providerId?: string;
+        modelId?: string;
+        fluidCompute?: boolean;
+        tunnelUrl?: string;
+        autoFallback?: boolean;
+      };
+
+      const prompt = typeof body.prompt === 'string' && body.prompt.trim()
+        ? body.prompt.trim().slice(0, 2000)
+        : 'Summarize the active OpenClaw routing path in two concise sentences.';
+      const providerId = body.providerId || activeRouting.primaryProvider;
+      const modelId = body.modelId || activeRouting.primaryModel;
+      const timeoutBudgetMs = body.fluidCompute !== false ? 60000 : 10000;
+      const allowAutoFallback = body.autoFallback !== false;
+
+      const target = resolveProviderTarget(providerId, body.tunnelUrl);
+
+      const requestPayload = {
+        model: modelId,
+        messages: [
+          { role: 'system', content: 'You are OpenClaw routed through Vercel Free Tier.' },
+          { role: 'user', content: prompt },
+        ],
+        max_tokens: 600,
+        temperature: 0.2,
+        stream: true,
+      };
+
+      if (!target.configured) {
+        sendJson(res, 200, {
+          mode: 'dry_run',
+          httpStatus: null,
+          latencyMs: null,
+          timeoutBudgetMs,
+          withinVercelLimit: true,
+          providerId,
+          modelId,
+          endpoint: target.endpoint,
+          authEnvName: target.authEnvName,
+          fallbackChain: activeRouting.fallbackOrder.filter((p) => p !== providerId),
+          requestPayload,
+          responsePreview: `Dry-run validated. Add ${target.authEnvName} to your server or Vercel Environment Variables to execute live completions against ${target.endpoint}.`,
+        });
+        return;
+      }
+
+      const primaryTimeout = Math.min(timeoutBudgetMs, 18000);
+      const firstAttempt = await callUpstreamChatStreaming({
+        providerId,
+        modelId,
+        endpoint: target.endpoint,
+        token: target.token,
+        prompt,
+        timeoutMs: primaryTimeout,
+      });
+
+      if (firstAttempt.ok) {
+        sendJson(res, 200, {
+          mode: 'live_success',
+          httpStatus: firstAttempt.httpStatus,
+          latencyMs: firstAttempt.latencyMs,
+          timeoutBudgetMs,
+          withinVercelLimit: firstAttempt.latencyMs < timeoutBudgetMs,
+          providerId,
+          modelId,
+          endpoint: target.endpoint,
+          authEnvName: target.authEnvName,
+          fallbackChain: activeRouting.fallbackOrder.filter((p) => p !== providerId),
+          requestPayload,
+          responsePreview: firstAttempt.text,
+        });
+        return;
+      }
+
+      if (allowAutoFallback) {
+        const candidates: Array<{ providerId: string; modelId: string }> = [];
+
+        const sameProvBackup = cachedModels.find(
+          (m) =>
+            m.providerId === providerId &&
+            m.id !== modelId &&
+            m.healthStatus !== 'unhealthy'
+        );
+        if (sameProvBackup) {
+          candidates.push({ providerId, modelId: sameProvBackup.id });
+        }
+
+        for (const fbProv of activeRouting.fallbackOrder) {
+          if (fbProv === providerId) continue;
+          const fbModel = cachedModels.find(
+            (m) => m.providerId === fbProv && m.healthStatus !== 'unhealthy'
+          );
+          if (fbModel) {
+            candidates.push({ providerId: fbProv, modelId: fbModel.id });
+          }
+        }
+
+        for (const cand of candidates) {
+          const fbTarget = resolveProviderTarget(cand.providerId);
+          if (!fbTarget.configured) continue;
+
+          const fbAttempt = await callUpstreamChatStreaming({
+            providerId: cand.providerId,
+            modelId: cand.modelId,
+            endpoint: fbTarget.endpoint,
+            token: fbTarget.token,
+            prompt,
+            timeoutMs: 15000,
+          });
+
+          if (fbAttempt.ok) {
+            sendJson(res, 200, {
+              mode: 'live_success',
+              recoveredByFallback: true,
+              primaryAttemptError: `${providerId}/${modelId} returned HTTP ${firstAttempt.httpStatus}: ${firstAttempt.text}`,
+              httpStatus: fbAttempt.httpStatus,
+              latencyMs: fbAttempt.latencyMs,
+              timeoutBudgetMs,
+              withinVercelLimit: fbAttempt.latencyMs < timeoutBudgetMs,
+              providerId: cand.providerId,
+              modelId: cand.modelId,
+              endpoint: fbTarget.endpoint,
+              authEnvName: fbTarget.authEnvName,
+              fallbackChain: activeRouting.fallbackOrder.filter((p) => p !== cand.providerId),
+              requestPayload: { ...requestPayload, model: cand.modelId },
+              responsePreview: fbAttempt.text,
+            });
+            return;
+          }
+        }
+      }
+
+      sendJson(res, 200, {
+        mode: 'live_error',
         httpStatus: firstAttempt.httpStatus,
         latencyMs: firstAttempt.latencyMs,
         timeoutBudgetMs,
@@ -1266,197 +1390,131 @@ export function createApiApp() {
       return;
     }
 
-    // If primary failed/timed out and Auto-Fallback is enabled, rescue via healthy fallback
-    if (allowAutoFallback) {
-      const candidates: Array<{ providerId: string; modelId: string }> = [];
+    if (method === 'POST' && pathname === '/api/openclaw/v1/chat/completions') {
+      const body = (await readJsonBody(req)) as {
+        model?: string;
+        messages?: Array<{ role: string; content: string }>;
+        max_tokens?: number;
+        temperature?: number;
+      };
 
-      const sameProvBackup = cachedModels.find(
-        (m) =>
-          m.providerId === providerId &&
-          m.id !== modelId &&
-          m.healthStatus !== 'unhealthy'
-      );
-      if (sameProvBackup) {
-        candidates.push({ providerId, modelId: sameProvBackup.id });
-      }
+      const cascade = [
+        activeRouting.primaryProvider,
+        ...activeRouting.fallbackOrder.filter((p) => p !== activeRouting.primaryProvider),
+      ];
 
-      for (const fbProv of activeRouting.fallbackOrder) {
-        if (fbProv === providerId) continue;
-        const fbModel = cachedModels.find(
-          (m) => m.providerId === fbProv && m.healthStatus !== 'unhealthy'
-        );
-        if (fbModel) {
-          candidates.push({ providerId: fbProv, modelId: fbModel.id });
+      const defaultModels: Record<string, string> = {
+        nvidia: activeRouting.primaryProvider === 'nvidia'
+          ? activeRouting.primaryModel
+          : 'nvidia/nemotron-3.5-super-vl-120b-a12b',
+        github: activeRouting.primaryProvider === 'github'
+          ? activeRouting.primaryModel
+          : 'gpt-4o-mini',
+        colab: activeRouting.primaryProvider === 'colab'
+          ? activeRouting.primaryModel
+          : 'qwen2.5:14b-instruct-q4_K_M',
+        kaggle: activeRouting.primaryProvider === 'kaggle'
+          ? activeRouting.primaryModel
+          : 'qwen2.5-coder:32b-instruct-q4_K_M',
+      };
+
+      const errors: Array<{ provider: string; reason: string }> = [];
+
+      for (const provider of cascade) {
+        let endpoint = '';
+        let token = '';
+        if (provider === 'nvidia') {
+          if (!process.env.NVIDIA_API_KEY) {
+            errors.push({ provider, reason: 'NVIDIA_API_KEY not set' });
+            continue;
+          }
+          endpoint = 'https://integrate.api.nvidia.com/v1/chat/completions';
+          token = process.env.NVIDIA_API_KEY;
+        } else if (provider === 'github') {
+          if (!process.env.GITHUB_TOKEN) {
+            errors.push({ provider, reason: 'GITHUB_TOKEN not set' });
+            continue;
+          }
+          endpoint = 'https://models.inference.ai.azure.com/chat/completions';
+          token = process.env.GITHUB_TOKEN;
+        } else if (provider === 'colab') {
+          const base = (activeRouting.colabTunnelHost || process.env.COLAB_TUNNEL_URL || '').trim();
+          if (!base || !isSafePublicHttpsUrl(base)) {
+            errors.push({ provider, reason: 'COLAB_TUNNEL_URL not configured' });
+            continue;
+          }
+          endpoint = `${base.replace(/\/+$/, '')}/chat/completions`;
+          token = process.env.TUNNEL_BEARER_TOKEN || '';
+        } else if (provider === 'kaggle') {
+          const base = (activeRouting.kaggleTunnelHost || process.env.KAGGLE_TUNNEL_URL || '').trim();
+          if (!base || !isSafePublicHttpsUrl(base)) {
+            errors.push({ provider, reason: 'KAGGLE_TUNNEL_URL not configured' });
+            continue;
+          }
+          endpoint = `${base.replace(/\/+$/, '')}/chat/completions`;
+          token = process.env.TUNNEL_BEARER_TOKEN || '';
         }
-      }
 
-      for (const cand of candidates) {
-        const fbTarget = resolveProviderTarget(cand.providerId);
-        if (!fbTarget.configured) continue;
+        try {
+          const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+          if (token) headers.Authorization = `Bearer ${token}`;
+          const modelToUse = body.model && provider === activeRouting.primaryProvider
+            ? body.model
+            : defaultModels[provider];
 
-        const fbAttempt = await callUpstreamChatStreaming({
-          providerId: cand.providerId,
-          modelId: cand.modelId,
-          endpoint: fbTarget.endpoint,
-          token: fbTarget.token,
-          prompt,
-          timeoutMs: 15000,
-        });
+          const { res: upstream } = await timedFetch(
+            endpoint,
+            {
+              method: 'POST',
+              headers,
+              body: JSON.stringify({
+                model: modelToUse,
+                messages: body.messages || [{ role: 'user', content: 'Hello' }],
+                max_tokens: body.max_tokens || 600,
+                temperature: body.temperature ?? 0.2,
+                stream: false,
+              }),
+            },
+            activeRouting.fluidCompute ? 45000 : 8500
+          );
 
-        if (fbAttempt.ok) {
-          res.json({
-            mode: 'live_success',
-            recoveredByFallback: true,
-            primaryAttemptError: `${providerId}/${modelId} returned HTTP ${firstAttempt.httpStatus}: ${firstAttempt.text}`,
-            httpStatus: fbAttempt.httpStatus,
-            latencyMs: fbAttempt.latencyMs,
-            timeoutBudgetMs,
-            withinVercelLimit: fbAttempt.latencyMs < timeoutBudgetMs,
-            providerId: cand.providerId,
-            modelId: cand.modelId,
-            endpoint: fbTarget.endpoint,
-            authEnvName: fbTarget.authEnvName,
-            fallbackChain: activeRouting.fallbackOrder.filter((p) => p !== cand.providerId),
-            requestPayload: { ...requestPayload, model: cand.modelId },
-            responsePreview: fbAttempt.text,
+          if (upstream.ok) {
+            const data = await upstream.json();
+            sendJson(res, 200, data, {
+              'X-OpenClaw-Provider': provider,
+              'X-OpenClaw-Model': modelToUse,
+            });
+            return;
+          }
+          if ((upstream.status === 404 || upstream.status === 410) && activeRouting.autoHealModel) {
+            void syncAllProviderModels({ autoHeal: true });
+          }
+          errors.push({ provider, reason: `HTTP ${upstream.status}` });
+        } catch (err) {
+          errors.push({
+            provider,
+            reason: err instanceof Error ? err.message : 'Request failed',
           });
-          return;
         }
       }
+
+      sendJson(res, 502, {
+        error: {
+          message: 'All configured OpenClaw providers failed or are unconfigured.',
+          attempts: errors,
+        },
+      });
+      return;
     }
 
-    res.json({
-      mode: 'live_error',
-      httpStatus: firstAttempt.httpStatus,
-      latencyMs: firstAttempt.latencyMs,
-      timeoutBudgetMs,
-      withinVercelLimit: firstAttempt.latencyMs < timeoutBudgetMs,
-      providerId,
-      modelId,
-      endpoint: target.endpoint,
-      authEnvName: target.authEnvName,
-      fallbackChain: activeRouting.fallbackOrder.filter((p) => p !== providerId),
-      requestPayload,
-      responsePreview: firstAttempt.text,
+    sendJson(res, 404, { error: `Unknown API route: ${method} ${pathname}` });
+  } catch (err) {
+    sendJson(res, 500, {
+      error: err instanceof Error ? err.message : 'Internal server error',
     });
-  });
+  }
+}
 
-  // Live OpenAI-compatible OpenClaw gateway endpoint with automatic fallback cascade
-  app.post('/api/openclaw/v1/chat/completions', async (req: Request, res: Response) => {
-    const body = (req.body || {}) as {
-      model?: string;
-      messages?: Array<{ role: string; content: string }>;
-      max_tokens?: number;
-      temperature?: number;
-    };
-
-    const cascade = [
-      activeRouting.primaryProvider,
-      ...activeRouting.fallbackOrder.filter((p) => p !== activeRouting.primaryProvider),
-    ];
-
-    const defaultModels: Record<string, string> = {
-      nvidia: activeRouting.primaryProvider === 'nvidia'
-        ? activeRouting.primaryModel
-        : 'nvidia/nemotron-3.5-super-vl-120b-a12b',
-      github: activeRouting.primaryProvider === 'github'
-        ? activeRouting.primaryModel
-        : 'gpt-4o-mini',
-      colab: activeRouting.primaryProvider === 'colab'
-        ? activeRouting.primaryModel
-        : 'qwen2.5:14b-instruct-q4_K_M',
-      kaggle: activeRouting.primaryProvider === 'kaggle'
-        ? activeRouting.primaryModel
-        : 'qwen2.5-coder:32b-instruct-q4_K_M',
-    };
-
-    const errors: Array<{ provider: string; reason: string }> = [];
-
-    for (const provider of cascade) {
-      let endpoint = '';
-      let token = '';
-      if (provider === 'nvidia') {
-        if (!process.env.NVIDIA_API_KEY) {
-          errors.push({ provider, reason: 'NVIDIA_API_KEY not set' });
-          continue;
-        }
-        endpoint = 'https://integrate.api.nvidia.com/v1/chat/completions';
-        token = process.env.NVIDIA_API_KEY;
-      } else if (provider === 'github') {
-        if (!process.env.GITHUB_TOKEN) {
-          errors.push({ provider, reason: 'GITHUB_TOKEN not set' });
-          continue;
-        }
-        endpoint = 'https://models.inference.ai.azure.com/chat/completions';
-        token = process.env.GITHUB_TOKEN;
-      } else if (provider === 'colab') {
-        const base = (activeRouting.colabTunnelHost || process.env.COLAB_TUNNEL_URL || '').trim();
-        if (!base || !isSafePublicHttpsUrl(base)) {
-          errors.push({ provider, reason: 'COLAB_TUNNEL_URL not configured' });
-          continue;
-        }
-        endpoint = `${base.replace(/\/+$/, '')}/chat/completions`;
-        token = process.env.TUNNEL_BEARER_TOKEN || '';
-      } else if (provider === 'kaggle') {
-        const base = (activeRouting.kaggleTunnelHost || process.env.KAGGLE_TUNNEL_URL || '').trim();
-        if (!base || !isSafePublicHttpsUrl(base)) {
-          errors.push({ provider, reason: 'KAGGLE_TUNNEL_URL not configured' });
-          continue;
-        }
-        endpoint = `${base.replace(/\/+$/, '')}/chat/completions`;
-        token = process.env.TUNNEL_BEARER_TOKEN || '';
-      }
-
-      try {
-        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-        if (token) headers.Authorization = `Bearer ${token}`;
-        const modelToUse = body.model && provider === activeRouting.primaryProvider
-          ? body.model
-          : defaultModels[provider];
-
-        const { res: upstream } = await timedFetch(
-          endpoint,
-          {
-            method: 'POST',
-            headers,
-            body: JSON.stringify({
-              model: modelToUse,
-              messages: body.messages || [{ role: 'user', content: 'Hello' }],
-              max_tokens: body.max_tokens || 600,
-              temperature: body.temperature ?? 0.2,
-              stream: false,
-            }),
-          },
-          activeRouting.fluidCompute ? 45000 : 8500
-        );
-
-        if (upstream.ok) {
-          const data = await upstream.json();
-          res.setHeader('X-OpenClaw-Provider', provider);
-          res.setHeader('X-OpenClaw-Model', modelToUse);
-          res.json(data);
-          return;
-        }
-        // If a model was retired/removed (404/410), auto-heal catalog for next request
-        if ((upstream.status === 404 || upstream.status === 410) && activeRouting.autoHealModel) {
-          void syncAllProviderModels({ autoHeal: true });
-        }
-        errors.push({ provider, reason: `HTTP ${upstream.status}` });
-      } catch (err) {
-        errors.push({
-          provider,
-          reason: err instanceof Error ? err.message : 'Request failed',
-        });
-      }
-    }
-
-    res.status(502).json({
-      error: {
-        message: 'All configured OpenClaw providers failed or are unconfigured.',
-        attempts: errors,
-      },
-    });
-  });
-
-  return app;
+export default async function handler(req: ApiRequest, res: ServerResponse) {
+  return handleApiRequest(req, res);
 }

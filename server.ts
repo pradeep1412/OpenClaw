@@ -2,7 +2,7 @@ import 'dotenv/config';
 import express, { type Request, type Response } from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { createApiApp } from './server/app.ts';
+import { handleApiRequest } from './api/index.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -11,7 +11,13 @@ const PORT = Number(process.env.PORT || 3000);
 const isProduction = process.env.NODE_ENV === 'production';
 
 async function startServer() {
-  const app = createApiApp();
+  const app = express();
+
+  // Delegate all /api/* routes to the shared zero-dependency handler in api/index.ts
+  app.use('/api', (req: Request, res: Response) => {
+    const pathname = req.originalUrl.split('?')[0];
+    void handleApiRequest(req, res, pathname);
+  });
 
   if (!isProduction) {
     const { createServer: createViteServer } = await import('vite');

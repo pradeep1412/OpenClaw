@@ -94,7 +94,7 @@ export function generateVercelJson(cfg: GeneratorConfigInput): string {
     buildCommand: 'npm run build',
     outputDirectory: 'dist',
     functions: {
-      'api/[...path].ts': {
+      'api/index.ts': {
         maxDuration,
         memory: 1024,
       },
@@ -102,7 +102,11 @@ export function generateVercelJson(cfg: GeneratorConfigInput): string {
     rewrites: [
       {
         source: '/v1/(.*)',
-        destination: '/api/openclaw/v1/$1',
+        destination: '/api/index?__path=/api/openclaw/v1/$1',
+      },
+      {
+        source: '/api/(.*)',
+        destination: '/api/index?__path=/api/$1',
       },
       {
         source: '/((?!api/).*)',
