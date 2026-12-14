@@ -91,8 +91,10 @@ export function generateVercelJson(cfg: GeneratorConfigInput): string {
   const doc = {
     $schema: 'https://openapi.vercel.sh/vercel.json',
     framework: 'vite',
+    buildCommand: 'npm run build',
+    outputDirectory: 'dist',
     functions: {
-      'api/openclaw/**/*.ts': {
+      'api/[...path].ts': {
         maxDuration,
         memory: 1024,
       },
@@ -100,14 +102,18 @@ export function generateVercelJson(cfg: GeneratorConfigInput): string {
     rewrites: [
       {
         source: '/v1/(.*)',
-        destination: '/api/openclaw/$1',
+        destination: '/api/openclaw/v1/$1',
+      },
+      {
+        source: '/((?!api/).*)',
+        destination: '/index.html',
       },
     ],
     headers: [
       {
-        source: '/api/openclaw/(.*)',
+        source: '/api/(.*)',
         headers: [
-          { key: 'Cache-Control', value: 'no-store' },
+          { key: 'Cache-Control', value: 'no-store, no-transform' },
           { key: 'X-Accel-Buffering', value: 'no' },
         ],
       },
