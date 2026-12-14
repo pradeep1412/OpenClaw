@@ -144,6 +144,17 @@ const SEED_MODELS: Record<'nvidia' | 'github' | 'colab' | 'kaggle', DiscoveredMo
   ],
   colab: [
     {
+      id: 'qwen3.5:9b',
+      label: 'Qwen 3.5 9B (Colab T4)',
+      providerId: 'colab',
+      contextWindow: '32K',
+      speedNote: '~42 tok/s',
+      rateCeiling: 'Unlimited during session',
+      bestFor: 'Fast Colab T4 Ollama + ngrok/Cloudflare bursts',
+      streamRequiredOnVercel: false,
+      source: 'fallback_seed',
+    },
+    {
       id: 'qwen2.5:14b-instruct-q4_K_M',
       label: 'Qwen 2.5 14B Q4 (Colab T4)',
       providerId: 'colab',
@@ -263,19 +274,36 @@ async function timedFetch(url: string, init: RequestInit = {}, timeoutMs = 6000)
   }
 }
 
+function normalizeTunnelOpenAiBase(rawUrl: string): string {
+  const clean = rawUrl.trim().replace(/\/+$/, '');
+  if (!clean) return '';
+  return clean.endsWith('/v1') ? clean : `${clean}/v1`;
+}
+
+function buildTunnelHeaders(token = ''): Record<string, string> {
+  const headers: Record<string, string> = {
+    'ngrok-skip-browser-warning': 'true',
+    'User-Agent': 'ClawMesh-OpenClaw-Gateway',
+  };
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  return headers;
+}
+
 async function fetchTunnelModels(
   providerId: 'colab' | 'kaggle',
   baseUrl: string
 ): Promise<{ models: DiscoveredModel[]; status: ProviderSyncResult['status']; detail: string }> {
-  const trimmed = baseUrl.trim().replace(/\/+$/, '');
-  if (!trimmed) {
+  const rawTrimmed = baseUrl.trim().replace(/\/+$/, '');
+  if (!rawTrimmed) {
     return {
       models: SEED_MODELS[providerId],
       status: 'fallback_seed',
       detail: `No ${providerId} tunnel URL set yet (showing default template models).`,
     };
   }
-  if (!isSafePublicHttpsUrl(trimmed)) {
+  if (!isSafePublicHttpsUrl(rawTrimmed)) {
     return {
       models: SEED_MODELS[providerId],
       status: 'unreachable',
@@ -283,10 +311,8 @@ async function fetchTunnelModels(
     };
   }
 
-  const headers: Record<string, string> = {};
-  if (process.env.TUNNEL_BEARER_TOKEN) {
-    headers.Authorization = `Bearer ${process.env.TUNNEL_BEARER_TOKEN}`;
-  }
+  const trimmed = normalizeTunnelOpenAiBase(rawTrimmed);
+  const headers = buildTunnelHeaders(process.env.TUNNEL_BEARER_TOKEN || '');
 
   try {
     const { res } = await timedFetch(`${trimmed}/models`, { headers }, 5500);
@@ -666,7 +692,7 @@ function resolveProviderTarget(providerId: string, tunnelUrlOverride?: string) {
   }
   if (providerId === 'colab') {
     const effectiveUrl = (tunnelUrlOverride || activeRouting.colabTunnelHost || process.env.COLAB_TUNNEL_URL || '').trim();
-    const base = (effectiveUrl || 'https://your-colab-tunnel.trycloudflare.com/v1').replace(/\/+$/, '');
+    const base = normalizeTunnelOpenAiBase(effectiveUrl || 'https://your-colab-tunnel.ngrok-free.app/v1');
     return {
       endpoint: `${base}/chat/completions`,
       authEnvName: 'COLAB_TUNNEL_URL + TUNNEL_BEARER_TOKEN',
@@ -675,7 +701,7 @@ function resolveProviderTarget(providerId: string, tunnelUrlOverride?: string) {
     };
   }
   const effectiveUrl = (tunnelUrlOverride || activeRouting.kaggleTunnelHost || process.env.KAGGLE_TUNNEL_URL || '').trim();
-  const base = (effectiveUrl || 'https://your-kaggle-tunnel.trycloudflare.com/v1').replace(/\/+$/, '');
+  const base = normalizeTunnelOpenAiBase(effectiveUrl || 'https://your-kaggle-tunnel.trycloudflare.com/v1');
   return {
     endpoint: `${base}/chat/completions`,
     authEnvName: 'KAGGLE_TUNNEL_URL + TUNNEL_BEARER_TOKEN',
@@ -700,6 +726,9 @@ async function callUpstreamChatStreaming(params: {
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
       Accept: 'text/event-stream, application/json',
+      ...(params.providerId === 'colab' || params.providerId === 'kaggle'
+        ? buildTunnelHeaders(params.token)
+        : {}),
     };
     if (params.token) {
       headers.Authorization = `Bearer ${params.token}`;
@@ -1165,7 +1194,7 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
         results.colab = {
           status: 'unconfigured',
           latencyMs: null,
-          detail: 'No Colab Cloudflare tunnel URL configured yet.',
+          detail: 'No Colab ngrok or Cloudflare tunnel URL configured yet.',
         };
       } else if (!isSafePublicHttpsUrl(colabUrl)) {
         results.colab = {
@@ -1175,17 +1204,15 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
         };
       } else {
         try {
-          const target = `${colabUrl.replace(/\/+$/, '')}/models`;
+          const target = `${normalizeTunnelOpenAiBase(colabUrl)}/models`;
           const { res: colabRes, latencyMs } = await timedFetch(target, {
-            headers: process.env.TUNNEL_BEARER_TOKEN
-              ? { Authorization: `Bearer ${process.env.TUNNEL_BEARER_TOKEN}` }
-              : {},
+            headers: buildTunnelHeaders(process.env.TUNNEL_BEARER_TOKEN || ''),
           });
           results.colab = {
             status: colabRes.ok ? 'reachable' : 'unreachable',
             latencyMs,
             detail: colabRes.ok
-              ? 'Colab tunnel /models responded.'
+              ? 'Colab tunnel /v1/models responded.'
               : `Colab tunnel returned HTTP ${colabRes.status} (session may be asleep).`,
           };
         } catch {
@@ -1202,7 +1229,7 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
         results.kaggle = {
           status: 'unconfigured',
           latencyMs: null,
-          detail: 'No Kaggle Cloudflare tunnel URL configured yet.',
+          detail: 'No Kaggle Cloudflare/ngrok tunnel URL configured yet.',
         };
       } else if (!isSafePublicHttpsUrl(kaggleUrl)) {
         results.kaggle = {
@@ -1212,17 +1239,15 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
         };
       } else {
         try {
-          const target = `${kaggleUrl.replace(/\/+$/, '')}/models`;
+          const target = `${normalizeTunnelOpenAiBase(kaggleUrl)}/models`;
           const { res: kagRes, latencyMs } = await timedFetch(target, {
-            headers: process.env.TUNNEL_BEARER_TOKEN
-              ? { Authorization: `Bearer ${process.env.TUNNEL_BEARER_TOKEN}` }
-              : {},
+            headers: buildTunnelHeaders(process.env.TUNNEL_BEARER_TOKEN || ''),
           });
           results.kaggle = {
             status: kagRes.ok ? 'reachable' : 'unreachable',
             latencyMs,
             detail: kagRes.ok
-              ? 'Kaggle 2xT4 tunnel /models responded.'
+              ? 'Kaggle 2xT4 tunnel /v1/models responded.'
               : `Kaggle tunnel returned HTTP ${kagRes.status} (notebook may be idle).`,
           };
         } catch {
@@ -1412,7 +1437,7 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
           : 'gpt-4o-mini',
         colab: activeRouting.primaryProvider === 'colab'
           ? activeRouting.primaryModel
-          : 'qwen2.5:14b-instruct-q4_K_M',
+          : 'qwen3.5:9b',
         kaggle: activeRouting.primaryProvider === 'kaggle'
           ? activeRouting.primaryModel
           : 'qwen2.5-coder:32b-instruct-q4_K_M',
@@ -1443,7 +1468,7 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
             errors.push({ provider, reason: 'COLAB_TUNNEL_URL not configured' });
             continue;
           }
-          endpoint = `${base.replace(/\/+$/, '')}/chat/completions`;
+          endpoint = `${normalizeTunnelOpenAiBase(base)}/chat/completions`;
           token = process.env.TUNNEL_BEARER_TOKEN || '';
         } else if (provider === 'kaggle') {
           const base = (activeRouting.kaggleTunnelHost || process.env.KAGGLE_TUNNEL_URL || '').trim();
@@ -1451,12 +1476,15 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
             errors.push({ provider, reason: 'KAGGLE_TUNNEL_URL not configured' });
             continue;
           }
-          endpoint = `${base.replace(/\/+$/, '')}/chat/completions`;
+          endpoint = `${normalizeTunnelOpenAiBase(base)}/chat/completions`;
           token = process.env.TUNNEL_BEARER_TOKEN || '';
         }
 
         try {
-          const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+          const headers: Record<string, string> = {
+            'Content-Type': 'application/json',
+            ...(provider === 'colab' || provider === 'kaggle' ? buildTunnelHeaders(token) : {}),
+          };
           if (token) headers.Authorization = `Bearer ${token}`;
           const modelToUse = body.model && provider === activeRouting.primaryProvider
             ? body.model

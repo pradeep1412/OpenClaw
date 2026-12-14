@@ -120,7 +120,7 @@ export function UsageMonitor({
               htmlFor="colab-tunnel-url"
               className="block text-xs font-medium text-slate-700"
             >
-              Google Colab Public Tunnel Endpoint (non-secret HTTPS URL)
+              Google Colab Tunnel Endpoint (ngrok or Cloudflare HTTPS · /v1 auto-added)
             </label>
             <div className="flex gap-2">
               <input
@@ -128,7 +128,7 @@ export function UsageMonitor({
                 type="url"
                 value={colabInput}
                 onChange={(e) => setColabInput(e.target.value)}
-                placeholder="https://example-colab.trycloudflare.com/v1"
+                placeholder="https://xxxx.ngrok-free.app or https://xxxx.trycloudflare.com/v1"
                 className="flex-1 min-w-0 px-3 py-2 text-xs font-mono bg-slate-50 border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600 focus:bg-white"
               />
               <button

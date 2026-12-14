@@ -95,12 +95,12 @@ export const PLATFORMS: PlatformSpec[] = [
     name: 'Google Colab',
     role: 'On-Demand 15GB T4 Tunnel Worker',
     tierName: 'Free Runtime',
-    endpointBase: 'https://<tunnel-id>.trycloudflare.com/v1',
+    endpointBase: 'https://<tunnel-id>.ngrok-free.app/v1 (or trycloudflare.com/v1)',
     freeLimitsSummary: '15 GB T4 VRAM · ~2–4 hrs/day dynamic GPU allowance',
     timeoutOrSessionRule: '90 min idle disconnect · 12 hr max session · dynamic cooldowns',
     resetSchedule: 'Rolling 24h compute heuristic',
     vercelIntegrationNote:
-      'Run Ollama + cloudflared inside Colab and update COLAB_TUNNEL_URL or pass via OpenClaw dynamic tunnel registry.',
+      'Run Ollama + ngrok (with ngrok-skip-browser-warning) or cloudflared inside Colab and auto-register via /api/tunnel/register.',
     envVars: ['COLAB_TUNNEL_URL', 'TUNNEL_BEARER_TOKEN'],
   },
   {
@@ -212,6 +212,16 @@ export const MODELS: ModelSpec[] = [
     streamRequiredOnVercel: true,
   },
   // Google Colab
+  {
+    id: 'qwen3.5:9b',
+    label: 'Qwen 3.5 9B (Colab T4)',
+    providerId: 'colab',
+    contextWindow: '32K',
+    speedNote: '~42 tok/s',
+    rateCeiling: 'Unlimited during session',
+    bestFor: 'Fast Colab T4 Ollama + ngrok/Cloudflare bursts',
+    streamRequiredOnVercel: false,
+  },
   {
     id: 'qwen2.5:14b-instruct-q4_K_M',
     label: 'Qwen 2.5 14B Q4 (Colab T4)',

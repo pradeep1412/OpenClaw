@@ -10,7 +10,6 @@ import {
 } from 'lucide-react';
 import {
   generateOpenClawJson,
-  generateTunnelScript,
   generateVercelJson,
   type GeneratorConfigInput,
 } from '../utils/configGenerators';
@@ -115,19 +114,36 @@ export function SetupGuide({
     {
       id: 'step-4-colab',
       number: '04',
-      title: 'Connect Google Colab Free T4 GPU via Cloudflare Tunnel',
+      title: 'Connect Google Colab Free T4 GPU (ngrok or Cloudflare)',
       platform: 'Google Colab · 15 GB T4 VRAM · ~2–4 hrs/day',
       duration: '3 min',
       summary:
-        'When you want uncapped local token bursts without API rate limits, spin up Ollama inside Colab and expose port 11434 through a free HTTPS Cloudflare Tunnel.',
+        'Already running Ollama + ngrok on port 11434 in Colab? Paste your ngrok-free.app URL directly into Usage & Probes (we automatically append /v1 and send ngrok-skip-browser-warning) or run the snippet below to auto-register on notebook boot.',
       instructions: [
-        'Create a new Colab notebook -> Runtime -> Change runtime type -> T4 GPU.',
-        'Optional zero-touch mode: set os.environ["CLAWMESH_VERCEL_URL"]="https://your-app.vercel.app" before running so Colab auto-registers its new Cloudflare URL without copy-pasting.',
-        'Paste the Python tunnel script below into a code cell and run it.',
-        'If running manually without CLAWMESH_VERCEL_URL, append /v1 to the printed trycloudflare.com URL and save it in Usage & Probes.',
+        'In your Colab notebook running Ollama on port 11434 + ngrok (--host-header="localhost:11434"), copy the https://....ngrok-free.app URL from ngrok.log.',
+        'Paste that URL into Usage & Probes -> Google Colab Tunnel Endpoint and click Save URL (no need to manually add /v1).',
+        'Or run the auto-register snippet below at the bottom of your Colab notebook to push ngrok.log -> Vercel /api/tunnel/register automatically (or use the full Cloudflare script in Config & Deploy).',
       ],
-      codeTitle: 'Colab / Kaggle Cell Script (Ollama + Cloudflared + Auto-Register)',
-      codeSnippet: generateTunnelScript(),
+      codeTitle: 'Colab Cell: Auto-Register Your ngrok.log URL with Vercel',
+      codeSnippet: `import json, re, urllib.request
+
+VERCEL_URL = "https://openclaw-kappa-ashen.vercel.app"  # your Vercel URL
+GATEWAY_SECRET = ""  # optional: match OPENCLAW_GATEWAY_SECRET if set
+
+log_text = open("ngrok.log").read()
+match = re.search(r"url=(https://[^\\s]+\\.ngrok[^\\s]*)", log_text)
+if match:
+    ngrok_url = match.group(1).strip()
+    req = urllib.request.Request(
+        f"{VERCEL_URL.rstrip('/')}/api/tunnel/register",
+        data=json.dumps({"provider": "colab", "tunnelUrl": ngrok_url, "activate": False}).encode(),
+        headers={
+            "Content-Type": "application/json",
+            **({"Authorization": f"Bearer {GATEWAY_SECRET}"} if GATEWAY_SECRET else {}),
+        },
+        method="POST",
+    )
+    print(urllib.request.urlopen(req, timeout=10).read().decode())`,
       actionLabel: 'Save & Probe Tunnel URL',
       actionTab: 'usage',
     },
