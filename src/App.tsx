@@ -11,6 +11,7 @@ import {
   Download,
   BookOpen,
   Sparkles,
+  Bell,
 } from 'lucide-react';
 import {
   INITIAL_QUOTAS,
@@ -28,9 +29,11 @@ import { ConfigGenerator } from './components/ConfigGenerator';
 import { LiveSandbox } from './components/LiveSandbox';
 import { SetupGuide } from './components/SetupGuide';
 import { OpenRouterModal } from './components/OpenRouterModal';
+import { TailmateInspector } from './components/TailmateInspector';
+import { DiscordCronManager } from './components/DiscordCronManager';
 import { generateOpenClawJson, generateVercelJson } from './utils/configGenerators';
 
-type NavTab = 'overview' | 'setup' | 'topology' | 'usage' | 'configs' | 'sandbox';
+type NavTab = 'overview' | 'tailmate' | 'discord-cron' | 'setup' | 'topology' | 'usage' | 'configs' | 'sandbox';
 
 interface PersistedState {
   primaryProvider: InferenceProviderId;
@@ -68,6 +71,8 @@ const DEFAULT_STATE: PersistedState = {
 
 const NAV_ITEMS: Array<{ id: NavTab; label: string; Icon: typeof Layers }> = [
   { id: 'overview', label: 'Model Switcher', Icon: Layers },
+  { id: 'tailmate', label: 'TailMate Logs', Icon: Terminal },
+  { id: 'discord-cron', label: 'Discord & Cron', Icon: Bell },
   { id: 'setup', label: 'Setup Guide', Icon: BookOpen },
   { id: 'topology', label: 'Wiring Layouts', Icon: GitBranch },
   { id: 'usage', label: 'Usage & Probes', Icon: Activity },
@@ -685,6 +690,25 @@ export default function App() {
               }
               onNavigateTab={(t) => setActiveTab(t)}
               onOpenOpenRouterModal={() => setOpenRouterModalOpen(true)}
+            />
+          )}
+
+          {activeTab === 'tailmate' && (
+            <TailmateInspector
+              models={liveModels}
+              primaryProvider={state.primaryProvider}
+              primaryModel={state.primaryModel}
+              onNavigateTab={(t) => setActiveTab(t)}
+            />
+          )}
+
+          {activeTab === 'discord-cron' && (
+            <DiscordCronManager
+              primaryProvider={state.primaryProvider}
+              primaryModel={state.primaryModel}
+              colabTunnels={state.colabTunnels}
+              kaggleTunnels={state.kaggleTunnels}
+              onNavigateTab={(t) => setActiveTab(t)}
             />
           )}
 
