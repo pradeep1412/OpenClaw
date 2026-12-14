@@ -1,5 +1,5 @@
-export type PlatformId = 'vercel' | 'nvidia' | 'github' | 'colab' | 'kaggle';
-export type InferenceProviderId = 'nvidia' | 'github' | 'colab' | 'kaggle';
+export type PlatformId = 'vercel' | 'nvidia' | 'github' | 'openrouter' | 'colab' | 'kaggle';
+export type InferenceProviderId = 'nvidia' | 'github' | 'openrouter' | 'colab' | 'kaggle';
 
 export interface TunnelNode {
   id: string;

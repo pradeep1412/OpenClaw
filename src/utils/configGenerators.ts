@@ -65,6 +65,16 @@ export function generateOpenClawJson(
             .filter((m) => m.providerId === 'github')
             .map((m) => ({ id: m.id, name: m.label })),
         },
+        openrouter: {
+          baseUrl: 'https://openrouter.ai/api/v1',
+          apiKeyEnv: 'OPENROUTER_API_KEY',
+          api: 'openai-completions',
+          rateLimitRpm: 20,
+          dynamicDiscoveryUrl: 'https://openrouter.ai/api/v1/models',
+          models: catalog
+            .filter((m) => m.providerId === 'openrouter')
+            .map((m) => ({ id: m.id, name: m.label })),
+        },
         colab: {
           baseUrl: cfg.colabTunnels?.find((n) => n.enabled)?.url || cfg.colabTunnelHost || '${COLAB_TUNNEL_URL}',
           poolNodes: (cfg.colabTunnels || []).filter((n) => n.enabled).map((n) => ({
@@ -259,6 +269,9 @@ NVIDIA_API_KEY=nvapi-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 
 # Secondary Fallback: GitHub Models & Actions (PAT with models:read)
 GITHUB_TOKEN=github_pat_xxxxxxxxxxxxxxxxxxxxxxxx
+
+# OpenRouter Free Tier (openrouter.ai/keys)
+OPENROUTER_API_KEY=sk-or-v1-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 
 # On-Demand GPU Tunnels: Multiple Google Colab & Kaggle accounts (comma-separated, /v1 optional)
 COLAB_TUNNEL_URLS=https://colab-acct1.ngrok-free.app,https://colab-acct2.ngrok-free.app

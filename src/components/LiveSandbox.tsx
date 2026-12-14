@@ -197,6 +197,7 @@ export function LiveSandbox({
             >
               <option value="nvidia">NVIDIA NIM Free Tier</option>
               <option value="github">GitHub Models Free Tier</option>
+              <option value="openrouter">OpenRouter Free Tier</option>
               <option value="colab">Google Colab T4 Tunnel</option>
               <option value="kaggle">Kaggle 2xT4 Tunnel</option>
             </select>

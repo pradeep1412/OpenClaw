@@ -52,6 +52,7 @@ interface OverviewRouterProps {
 const PROVIDER_LABELS: Record<InferenceProviderId, string> = {
   nvidia: 'NVIDIA NIM',
   github: 'GitHub Models',
+  openrouter: 'OpenRouter Free',
   colab: 'Google Colab',
   kaggle: 'Kaggle 2xT4',
 };
@@ -364,7 +365,7 @@ export function OverviewRouter({
 
           {/* Live Catalog Sync Summary Strip */}
           <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-600 pt-1">
-            {(['nvidia', 'github', 'colab', 'kaggle'] as const).map((pid) => {
+            {(['nvidia', 'github', 'openrouter', 'colab', 'kaggle'] as const).map((pid) => {
               const info = syncInfo[pid];
               const count = catalog.filter((m) => m.providerId === pid).length;
               const statusText =
@@ -407,6 +408,7 @@ export function OverviewRouter({
                   { id: 'all', label: `All (${catalog.length})` },
                   { id: 'nvidia', label: 'NVIDIA NIM' },
                   { id: 'github', label: 'GitHub' },
+                  { id: 'openrouter', label: 'OpenRouter' },
                   { id: 'colab', label: 'Colab T4' },
                   { id: 'kaggle', label: 'Kaggle 2xT4' },
                 ] as const

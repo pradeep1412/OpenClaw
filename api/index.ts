@@ -27,7 +27,7 @@ export interface RoutingState {
 export interface DiscoveredModel {
   id: string;
   label: string;
-  providerId: 'nvidia' | 'github' | 'colab' | 'kaggle';
+  providerId: 'nvidia' | 'github' | 'openrouter' | 'colab' | 'kaggle';
   contextWindow: string;
   speedNote: string;
   rateCeiling: string;
@@ -48,7 +48,7 @@ interface ModelHealthEntry {
 }
 
 export interface ProviderSyncResult {
-  providerId: 'nvidia' | 'github' | 'colab' | 'kaggle';
+  providerId: 'nvidia' | 'github' | 'openrouter' | 'colab' | 'kaggle';
   status: 'live_synced' | 'fallback_seed' | 'auth_missing' | 'unreachable';
   count: number;
   lastSyncedAt: string | null;
@@ -96,7 +96,7 @@ const activeRouting: RoutingState = {
   updatedAt: new Date().toISOString(),
 };
 
-const SEED_MODELS: Record<'nvidia' | 'github' | 'colab' | 'kaggle', DiscoveredModel[]> = {
+const SEED_MODELS: Record<'nvidia' | 'github' | 'openrouter' | 'colab' | 'kaggle', DiscoveredModel[]> = {
   nvidia: [
     {
       id: 'nvidia/nemotron-3.5-super-vl-120b-a12b',
@@ -178,6 +178,41 @@ const SEED_MODELS: Record<'nvidia' | 'github' | 'colab' | 'kaggle', DiscoveredMo
       source: 'fallback_seed',
     },
   ],
+  openrouter: [
+    {
+      id: 'deepseek/deepseek-r1:free',
+      label: 'DeepSeek R1 (OpenRouter Free)',
+      providerId: 'openrouter',
+      contextWindow: '64K',
+      speedNote: '~45 tok/s',
+      rateCeiling: 'Free tier limits',
+      bestFor: 'Free reasoning via OpenRouter',
+      streamRequiredOnVercel: true,
+      source: 'fallback_seed',
+    },
+    {
+      id: 'meta-llama/llama-3.3-70b-instruct:free',
+      label: 'Llama 3.3 70B Instruct (OpenRouter Free)',
+      providerId: 'openrouter',
+      contextWindow: '128K',
+      speedNote: '~55 tok/s',
+      rateCeiling: 'Free tier limits',
+      bestFor: 'Large open-weights model via OpenRouter',
+      streamRequiredOnVercel: true,
+      source: 'fallback_seed',
+    },
+    {
+      id: 'google/gemini-2.5-flash:free',
+      label: 'Gemini 2.5 Flash (OpenRouter Free)',
+      providerId: 'openrouter',
+      contextWindow: '128K',
+      speedNote: '~95 tok/s',
+      rateCeiling: 'Free tier limits',
+      bestFor: 'Fast multimodal fallback',
+      streamRequiredOnVercel: false,
+      source: 'fallback_seed',
+    },
+  ],
   colab: [
     {
       id: 'qwen3.5:9b',
@@ -239,9 +274,10 @@ const SEED_MODELS: Record<'nvidia' | 'github' | 'colab' | 'kaggle', DiscoveredMo
   ],
 };
 
-const previousLiveIds: Record<'nvidia' | 'github' | 'colab' | 'kaggle', string[]> = {
+const previousLiveIds: Record<'nvidia' | 'github' | 'openrouter' | 'colab' | 'kaggle', string[]> = {
   nvidia: [],
   github: [],
+  openrouter: [],
   colab: [],
   kaggle: [],
 };
@@ -249,6 +285,7 @@ const previousLiveIds: Record<'nvidia' | 'github' | 'colab' | 'kaggle', string[]
 let cachedModels: DiscoveredModel[] = [
   ...SEED_MODELS.nvidia,
   ...SEED_MODELS.github,
+  ...SEED_MODELS.openrouter,
   ...SEED_MODELS.colab,
   ...SEED_MODELS.kaggle,
 ];
@@ -647,11 +684,12 @@ async function syncAllProviderModels(options: {
   autoHeal?: boolean;
 } = {}) {
   const now = new Date().toISOString();
-  const syncResults: Record<'nvidia' | 'github' | 'colab' | 'kaggle', ProviderSyncResult> = {
+  const syncResults: Record<'nvidia' | 'github' | 'colab' | 'kaggle' | 'openrouter', ProviderSyncResult> = {
     nvidia: { providerId: 'nvidia', status: 'fallback_seed', count: 0, lastSyncedAt: now, addedIds: [], removedIds: [], detail: '' },
     github: { providerId: 'github', status: 'fallback_seed', count: 0, lastSyncedAt: now, addedIds: [], removedIds: [], detail: '' },
     colab: { providerId: 'colab', status: 'fallback_seed', count: 0, lastSyncedAt: now, addedIds: [], removedIds: [], detail: '' },
     kaggle: { providerId: 'kaggle', status: 'fallback_seed', count: 0, lastSyncedAt: now, addedIds: [], removedIds: [], detail: '' },
+    openrouter: { providerId: 'openrouter', status: 'fallback_seed', count: 0, lastSyncedAt: now, addedIds: [], removedIds: [], detail: '' },
   };
 
   let nvidiaModels = SEED_MODELS.nvidia;
@@ -835,6 +873,76 @@ async function syncAllProviderModels(options: {
     };
   }
 
+  let openrouterModels = SEED_MODELS.openrouter;
+  if (process.env.OPENROUTER_API_KEY) {
+    try {
+      const { res } = await timedFetch(
+        'https://openrouter.ai/api/v1/models',
+        { headers: { Authorization: `Bearer ${process.env.OPENROUTER_API_KEY}` } },
+        6500
+      );
+      if (res.ok) {
+        const json = (await res.json()) as { data?: Array<{ id?: string; name?: string }> };
+        const rawIds = (json.data || []).map((m) => m.id).filter((id): id is string => Boolean(id));
+        if (rawIds.length > 0) {
+          openrouterModels = rawIds.map((id) => {
+            const seed = SEED_MODELS.openrouter.find((s) => s.id === id);
+            return {
+              id,
+              label: seed ? seed.label : formatModelLabel(id) + ' (OpenRouter)',
+              providerId: 'openrouter',
+              contextWindow: 'Dynamic',
+              speedNote: 'Live OpenRouter',
+              rateCeiling: 'Free tier limits',
+              bestFor: 'Discovered from openrouter.ai/api/v1/models',
+              streamRequiredOnVercel: true,
+              source: 'live_api',
+            };
+          });
+          syncResults.openrouter = {
+            providerId: 'openrouter',
+            status: 'live_synced',
+            count: openrouterModels.length,
+            lastSyncedAt: now,
+            addedIds: [],
+            removedIds: [],
+            detail: `Synced ${openrouterModels.length} live models from OpenRouter.`,
+          };
+        }
+      } else {
+        syncResults.openrouter = {
+          providerId: 'openrouter',
+          status: 'unreachable',
+          count: openrouterModels.length,
+          lastSyncedAt: now,
+          addedIds: [],
+          removedIds: [],
+          detail: `OpenRouter API returned HTTP ${res.status}; using fallback seed.`,
+        };
+      }
+    } catch {
+      syncResults.openrouter = {
+        providerId: 'openrouter',
+        status: 'unreachable',
+        count: openrouterModels.length,
+        lastSyncedAt: now,
+        addedIds: [],
+        removedIds: [],
+        detail: 'Timeout contacting OpenRouter API; using fallback seed.',
+      };
+    }
+  } else {
+    syncResults.openrouter = {
+      providerId: 'openrouter',
+      status: 'auth_missing',
+      count: openrouterModels.length,
+      lastSyncedAt: now,
+      addedIds: [],
+      removedIds: [],
+      detail: 'Set OPENROUTER_API_KEY in Vercel env to sync live OpenRouter models.',
+    };
+  }
+
   const colabNodes = getEffectiveTunnelNodes('colab', options.colabTunnels, options.colabTunnelUrl);
   const colabRes = await fetchTunnelPoolModels('colab', colabNodes);
   syncResults.colab = {
@@ -862,6 +970,7 @@ async function syncAllProviderModels(options: {
   cachedModels = [
     ...nvidiaModels,
     ...githubModels,
+    ...openrouterModels,
     ...colabRes.models,
     ...kaggleRes.models,
   ].map((m) => {
@@ -954,6 +1063,17 @@ function resolveProviderTargets(providerId: string, tunnelUrlOverride?: string) 
         token: process.env.GITHUB_TOKEN || '',
         configured: Boolean(process.env.GITHUB_TOKEN),
         nodeLabel: 'GitHub Models',
+      },
+    ];
+  }
+  if (providerId === 'openrouter') {
+    return [
+      {
+        endpoint: 'https://openrouter.ai/api/v1/chat/completions',
+        authEnvName: 'OPENROUTER_API_KEY',
+        token: process.env.OPENROUTER_API_KEY || '',
+        configured: Boolean(process.env.OPENROUTER_API_KEY),
+        nodeLabel: 'OpenRouter Free',
       },
     ];
   }
@@ -1511,6 +1631,32 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
         };
       }
 
+      if (process.env.OPENROUTER_API_KEY) {
+        try {
+          const { res: orRes, latencyMs } = await timedFetch('https://openrouter.ai/api/v1/models', {
+            headers: { Authorization: `Bearer ${process.env.OPENROUTER_API_KEY}` },
+          });
+          results.openrouter = {
+            status: orRes.ok ? 'reachable' : 'unreachable',
+            latencyMs,
+            detail: orRes.ok
+              ? 'OpenRouter Free API authenticated.'
+              : `OpenRouter API returned HTTP ${orRes.status}. Verify OPENROUTER_API_KEY.`,
+          };
+        } catch {
+          results.openrouter = {
+            status: 'unreachable',
+            latencyMs: null,
+            detail: 'Timeout connecting to openrouter.ai.',
+          };
+        }
+      } else {
+        results.openrouter = {
+          status: 'auth_missing',
+          latencyMs: null,
+          detail: 'Set OPENROUTER_API_KEY in Vercel Environment Variables to probe OpenRouter.',
+        };
+      }
       if (process.env.VERCEL_TOKEN) {
         try {
           const { res: vcRes, latencyMs } = await timedFetch('https://api.vercel.com/v2/user', {
