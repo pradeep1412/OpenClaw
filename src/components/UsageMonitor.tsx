@@ -9,19 +9,32 @@ import {
   XCircle,
   Plus,
   Minus,
+  Trash2,
 } from 'lucide-react';
 import type { ProbeEntry } from './OverviewRouter';
-import type { QuotaMetric } from '../data/platforms';
+import type { QuotaMetric, TunnelNode } from '../data/platforms';
+
+export interface NodeProbeEntry {
+  id: string;
+  providerId: 'colab' | 'kaggle';
+  label: string;
+  url: string;
+  status: 'reachable' | 'unreachable';
+  latencyMs: number | null;
+  detail: string;
+  installedModels?: Array<{ id: string; sizeLabel?: string }>;
+}
 
 interface UsageMonitorProps {
   quotas: QuotaMetric[];
   probeResults: Record<string, ProbeEntry>;
+  nodeProbeResults: Record<string, NodeProbeEntry>;
   probing: boolean;
   lastProbedAt: string | null;
   autoFailoverPercent: number;
-  colabTunnelHost: string;
-  kaggleTunnelHost: string;
-  onUpdateTunnelHosts: (colab: string, kaggle: string) => void;
+  colabTunnels: TunnelNode[];
+  kaggleTunnels: TunnelNode[];
+  onUpdateTunnelPools: (colabNodes: TunnelNode[], kaggleNodes: TunnelNode[]) => void;
   onAdjustQuota: (metricId: string, delta: number) => void;
   onResetQuota: (metricId: string) => void;
   onChangeFailoverPercent: (pct: number) => void;
@@ -31,29 +44,30 @@ interface UsageMonitorProps {
 export function UsageMonitor({
   quotas,
   probeResults,
+  nodeProbeResults,
   probing,
   lastProbedAt,
   autoFailoverPercent,
-  colabTunnelHost,
-  kaggleTunnelHost,
-  onUpdateTunnelHosts,
+  colabTunnels,
+  kaggleTunnels,
+  onUpdateTunnelPools,
   onAdjustQuota,
   onResetQuota,
   onChangeFailoverPercent,
   onRunProbe,
 }: UsageMonitorProps) {
-  const [colabInput, setColabInput] = useState(colabTunnelHost);
-  const [kaggleInput, setKaggleInput] = useState(kaggleTunnelHost);
+  const [colabDraft, setColabDraft] = useState<TunnelNode[]>(colabTunnels);
+  const [kaggleDraft, setKaggleDraft] = useState<TunnelNode[]>(kaggleTunnels);
   const [activeTimerTarget, setActiveTimerTarget] = useState<'colab' | 'kaggle' | null>(null);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
 
   useEffect(() => {
-    setColabInput(colabTunnelHost);
-  }, [colabTunnelHost]);
+    setColabDraft(colabTunnels);
+  }, [colabTunnels]);
 
   useEffect(() => {
-    setKaggleInput(kaggleTunnelHost);
-  }, [kaggleTunnelHost]);
+    setKaggleDraft(kaggleTunnels);
+  }, [kaggleTunnels]);
 
   useEffect(() => {
     if (!activeTimerTarget) return;
@@ -80,92 +94,261 @@ export function UsageMonitor({
     return [h, m, s].map((v) => String(v).padStart(2, '0')).join(':');
   }
 
+  function addNode(provider: 'colab' | 'kaggle') {
+    const setter = provider === 'colab' ? setColabDraft : setKaggleDraft;
+    setter((prev) => [
+      ...prev,
+      {
+        id: `${provider}-${Date.now().toString(36)}`,
+        providerId: provider,
+        label: `${provider === 'colab' ? 'Colab' : 'Kaggle'} Account ${prev.length + 1}`,
+        url: '',
+        enabled: true,
+        priority: prev.length,
+      },
+    ]);
+  }
+
+  function updateNode(
+    provider: 'colab' | 'kaggle',
+    id: string,
+    patch: Partial<TunnelNode>
+  ) {
+    const setter = provider === 'colab' ? setColabDraft : setKaggleDraft;
+    setter((prev) => prev.map((n) => (n.id === id ? { ...n, ...patch } : n)));
+  }
+
+  function removeNode(provider: 'colab' | 'kaggle', id: string) {
+    const setter = provider === 'colab' ? setColabDraft : setKaggleDraft;
+    setter((prev) =>
+      prev.filter((n) => n.id !== id).map((n, idx) => ({ ...n, priority: idx }))
+    );
+  }
+
+  function cleanUrlInput(raw: string) {
+    let u = raw.trim();
+    if (u.startsWith('url=')) u = u.slice(4).trim();
+    return u.replace(/\/+$/, '');
+  }
+
+  function handleSavePools() {
+    const cleanColab = colabDraft
+      .map((n, idx) => ({
+        ...n,
+        label: n.label.trim() || `Colab Account ${idx + 1}`,
+        url: cleanUrlInput(n.url),
+        priority: idx,
+      }))
+      .filter((n) => n.url.length > 0);
+
+    const cleanKaggle = kaggleDraft
+      .map((n, idx) => ({
+        ...n,
+        label: n.label.trim() || `Kaggle Account ${idx + 1}`,
+        url: cleanUrlInput(n.url),
+        priority: idx,
+      }))
+      .filter((n) => n.url.length > 0);
+
+    onUpdateTunnelPools(cleanColab, cleanKaggle);
+  }
+
   const probeEntries: Array<{ id: string; title: string }> = [
     { id: 'github', title: 'GitHub API & Models' },
     { id: 'nvidia', title: 'NVIDIA NIM API' },
     { id: 'vercel', title: 'Vercel Hobby API' },
-    { id: 'colab', title: 'Google Colab Tunnel' },
-    { id: 'kaggle', title: 'Kaggle 2xT4 Tunnel' },
+    { id: 'colab', title: 'Google Colab Tunnel Pool' },
+    { id: 'kaggle', title: 'Kaggle 2xT4 Tunnel Pool' },
   ];
+
+  function renderPoolCard(
+    provider: 'colab' | 'kaggle',
+    title: string,
+    subtitle: string,
+    placeholder: string,
+    nodes: TunnelNode[]
+  ) {
+    const activeCount = nodes.filter((n) => n.enabled && n.url.trim()).length;
+    return (
+      <div className="border border-slate-200 rounded-xl p-4 space-y-3 bg-slate-50/50">
+        <div className="flex items-center justify-between gap-3">
+          <div>
+            <h2 className="text-sm font-semibold text-slate-900">
+              {title}{' '}
+              <span className="font-mono text-xs font-normal text-slate-500">
+                ({activeCount} active)
+              </span>
+            </h2>
+            <p className="text-xs text-slate-500">{subtitle}</p>
+          </div>
+          <button
+            type="button"
+            onClick={() => addNode(provider)}
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-300 bg-white text-slate-800 hover:bg-slate-100 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            Add Account
+          </button>
+        </div>
+
+        {nodes.length === 0 ? (
+          <div className="border border-dashed border-slate-300 rounded-lg p-4 text-center text-xs text-slate-500 bg-white">
+            No {provider === 'colab' ? 'Colab' : 'Kaggle'} accounts added yet. Click "Add Account" to connect 1 or more notebooks for automatic failover.
+          </div>
+        ) : (
+          <div className="space-y-2.5">
+            {nodes.map((node, idx) => {
+              const probe = nodeProbeResults[node.id];
+              return (
+                <div
+                  key={node.id}
+                  className="bg-white border border-slate-200 rounded-lg p-3 space-y-2"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0 flex-1">
+                      <span className="text-xs font-mono text-slate-400 shrink-0">
+                        #{idx + 1}
+                      </span>
+                      <input
+                        type="text"
+                        value={node.label}
+                        onChange={(e) =>
+                          updateNode(provider, node.id, { label: e.target.value })
+                        }
+                        aria-label={`${title} label ${idx + 1}`}
+                        placeholder={`${provider === 'colab' ? 'Colab' : 'Kaggle'} Account ${idx + 1}`}
+                        className="w-full max-w-[200px] px-2.5 py-1 text-xs font-medium text-slate-900 bg-slate-50 border border-slate-200 rounded-md focus:outline-none focus:ring-2 focus:ring-teal-600 focus:bg-white"
+                      />
+                    </div>
+
+                    <div className="flex items-center gap-2 shrink-0">
+                      {probe && (
+                        <span
+                          className={`text-xs font-mono tabular-nums ${
+                            probe.status === 'reachable'
+                              ? 'text-emerald-700'
+                              : 'text-red-700'
+                          }`}
+                        >
+                          {probe.status === 'reachable'
+                            ? `Online · ${probe.latencyMs ?? 0} ms`
+                            : probe.detail}
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          updateNode(provider, node.id, { enabled: !node.enabled })
+                        }
+                        className={`px-2 py-1 text-xs font-medium rounded border whitespace-nowrap shrink-0 cursor-pointer ${
+                          node.enabled
+                            ? 'bg-teal-50 border-teal-300 text-teal-900'
+                            : 'bg-slate-100 border-slate-300 text-slate-500'
+                        }`}
+                      >
+                        {node.enabled ? 'Active' : 'Paused'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => removeNode(provider, node.id)}
+                        aria-label={`Remove ${node.label}`}
+                        className="p-1 text-slate-400 hover:text-red-600 rounded cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+
+                  <input
+                    type="url"
+                    value={node.url}
+                    onChange={(e) =>
+                      updateNode(provider, node.id, { url: e.target.value })
+                    }
+                    aria-label={`${title} URL ${idx + 1}`}
+                    placeholder={placeholder}
+                    className="w-full px-3 py-1.5 text-xs font-mono bg-slate-50 border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-teal-600 focus:bg-white"
+                  />
+
+                  {probe?.status === 'reachable' && (
+                    <div className="pt-1 flex flex-wrap items-center gap-1.5 text-xs text-slate-600">
+                      <span className="font-mono text-slate-500">ollama list:</span>
+                      {probe.installedModels && probe.installedModels.length > 0 ? (
+                        probe.installedModels.map((m) => (
+                          <span
+                            key={m.id}
+                            className="font-mono bg-slate-100 border border-slate-200 rounded px-1.5 py-0.5 text-slate-800"
+                          >
+                            {m.id}
+                            {m.sizeLabel ? ` (${m.sizeLabel})` : ''}
+                          </span>
+                        ))
+                      ) : (
+                        <span className="text-amber-700 font-medium">
+                          empty — run !ollama pull &lt;model&gt; in notebook
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-8">
-      {/* 1. Live Server Probe Results & Tunnel Endpoints */}
+      {/* 1. Live Server Probe Results & Multi-Account Tunnel Pools */}
       <section className="bg-white border border-slate-200 rounded-xl p-6 space-y-6">
         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 pb-5 border-b border-slate-200">
           <div>
             <h1 className="text-xl font-semibold text-slate-900">
-              Usage Monitor & Live Endpoint Probes
+              Usage Monitor & Multi-Account Tunnel Pools
             </h1>
             <p className="text-sm text-slate-600 mt-0.5">
-              Probe live GitHub rate limits, verify server-configured API environments, and track manual Colab/Kaggle GPU hours.
+              Connect multiple Google Colab and Kaggle accounts with automatic failover across accounts, and probe live API limits.
             </p>
           </div>
 
-          <button
-            type="button"
-            onClick={onRunProbe}
-            disabled={probing}
-            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium rounded-lg bg-slate-900 text-white hover:bg-slate-800 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <Activity className="w-3.5 h-3.5" />
-            {probing ? 'Probing Endpoints...' : 'Run Live Probe'}
-          </button>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={handleSavePools}
+              className="px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-300 bg-white text-slate-800 hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              Save & Probe Tunnels
+            </button>
+            <button
+              type="button"
+              onClick={onRunProbe}
+              disabled={probing}
+              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium rounded-lg bg-slate-900 text-white hover:bg-slate-800 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Activity className="w-3.5 h-3.5" />
+              {probing ? 'Probing Endpoints...' : 'Run Live Probe'}
+            </button>
+          </div>
         </div>
 
-        {/* Non-secret public Cloudflare tunnel URL inputs */}
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          <div className="space-y-1.5">
-            <label
-              htmlFor="colab-tunnel-url"
-              className="block text-xs font-medium text-slate-700"
-            >
-              Google Colab Tunnel Endpoint (ngrok or Cloudflare HTTPS · /v1 auto-added)
-            </label>
-            <div className="flex gap-2">
-              <input
-                id="colab-tunnel-url"
-                type="url"
-                value={colabInput}
-                onChange={(e) => setColabInput(e.target.value)}
-                placeholder="https://xxxx.ngrok-free.app or https://xxxx.trycloudflare.com/v1"
-                className="flex-1 min-w-0 px-3 py-2 text-xs font-mono bg-slate-50 border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600 focus:bg-white"
-              />
-              <button
-                type="button"
-                onClick={() => onUpdateTunnelHosts(colabInput, kaggleInput)}
-                className="px-3 py-2 text-xs font-medium border border-slate-300 rounded-lg text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                Save URL
-              </button>
-            </div>
-          </div>
-
-          <div className="space-y-1.5">
-            <label
-              htmlFor="kaggle-tunnel-url"
-              className="block text-xs font-medium text-slate-700"
-            >
-              Kaggle 2xT4 Public Tunnel Endpoint (non-secret HTTPS URL)
-            </label>
-            <div className="flex gap-2">
-              <input
-                id="kaggle-tunnel-url"
-                type="url"
-                value={kaggleInput}
-                onChange={(e) => setKaggleInput(e.target.value)}
-                placeholder="https://example-kaggle.trycloudflare.com/v1"
-                className="flex-1 min-w-0 px-3 py-2 text-xs font-mono bg-slate-50 border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600 focus:bg-white"
-              />
-              <button
-                type="button"
-                onClick={() => onUpdateTunnelHosts(colabInput, kaggleInput)}
-                className="px-3 py-2 text-xs font-medium border border-slate-300 rounded-lg text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                Save URL
-              </button>
-            </div>
-          </div>
+        {/* Multi-Account Colab & Kaggle Tunnel Pools */}
+        <div className="grid grid-cols-1 xl:grid-cols-2 gap-5">
+          {renderPoolCard(
+            'colab',
+            'Google Colab Accounts',
+            'Failover order: Account #1 -> #2 -> #3 (/v1 auto-added)',
+            'https://xxxx.ngrok-free.app or https://xxxx.trycloudflare.com/v1',
+            colabDraft
+          )}
+          {renderPoolCard(
+            'kaggle',
+            'Kaggle 2xT4 Accounts',
+            'Combine multiple 30 hrs/wk Kaggle pools automatically',
+            'https://xxxx.trycloudflare.com/v1 or https://xxxx.ngrok-free.app',
+            kaggleDraft
+          )}
         </div>
 
         {/* Probe Matrix */}

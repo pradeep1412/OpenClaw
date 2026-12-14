@@ -1,5 +1,14 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 
+export interface TunnelNode {
+  id: string;
+  providerId: 'colab' | 'kaggle';
+  label: string;
+  url: string;
+  enabled: boolean;
+  priority: number;
+}
+
 export interface RoutingState {
   primaryProvider: string;
   primaryModel: string;
@@ -10,6 +19,8 @@ export interface RoutingState {
   autoSyncMinutes: number;
   colabTunnelHost: string;
   kaggleTunnelHost: string;
+  colabTunnels: TunnelNode[];
+  kaggleTunnels: TunnelNode[];
   updatedAt: string;
 }
 
@@ -26,6 +37,7 @@ export interface DiscoveredModel {
   isNew?: boolean;
   healthStatus?: 'healthy' | 'unhealthy' | 'untested';
   lastHttpStatus?: number;
+  nodeLabel?: string;
 }
 
 interface ModelHealthEntry {
@@ -45,6 +57,28 @@ export interface ProviderSyncResult {
   detail: string;
 }
 
+function parseEnvTunnels(providerId: 'colab' | 'kaggle'): TunnelNode[] {
+  const multiRaw = providerId === 'colab'
+    ? (process.env.COLAB_TUNNEL_URLS || '')
+    : (process.env.KAGGLE_TUNNEL_URLS || '');
+  const singleRaw = providerId === 'colab'
+    ? (process.env.COLAB_TUNNEL_URL || '')
+    : (process.env.KAGGLE_TUNNEL_URL || '');
+  const urls = [
+    ...multiRaw.split(',').map((s) => s.trim()).filter(Boolean),
+    ...(singleRaw.trim() ? [singleRaw.trim()] : []),
+  ];
+  const unique = [...new Set(urls)];
+  return unique.map((url, idx) => ({
+    id: `${providerId}-env-${idx + 1}`,
+    providerId,
+    label: `${providerId === 'colab' ? 'Colab' : 'Kaggle'} Account ${idx + 1}`,
+    url,
+    enabled: true,
+    priority: idx,
+  }));
+}
+
 const modelHealthMap = new Map<string, ModelHealthEntry>();
 
 const activeRouting: RoutingState = {
@@ -57,6 +91,8 @@ const activeRouting: RoutingState = {
   autoSyncMinutes: 15,
   colabTunnelHost: process.env.COLAB_TUNNEL_URL || '',
   kaggleTunnelHost: process.env.KAGGLE_TUNNEL_URL || '',
+  colabTunnels: parseEnvTunnels('colab'),
+  kaggleTunnels: parseEnvTunnels('kaggle'),
   updatedAt: new Date().toISOString(),
 };
 
@@ -274,8 +310,18 @@ async function timedFetch(url: string, init: RequestInit = {}, timeoutMs = 6000)
   }
 }
 
+function cleanRawTunnelInput(rawUrl: string): string {
+  let clean = rawUrl.trim();
+  if (clean.startsWith('url=')) {
+    clean = clean.slice(4).trim();
+  }
+  clean = clean.replace(/\/+$/, '');
+  clean = clean.replace(/\/(api\/tags|api\/generate|v1\/models|v1\/chat\/completions)$/i, '');
+  return clean.replace(/\/+$/, '');
+}
+
 function normalizeTunnelOpenAiBase(rawUrl: string): string {
-  const clean = rawUrl.trim().replace(/\/+$/, '');
+  const clean = cleanRawTunnelInput(rawUrl);
   if (!clean) return '';
   return clean.endsWith('/v1') ? clean : `${clean}/v1`;
 }
@@ -291,94 +337,313 @@ function buildTunnelHeaders(token = ''): Record<string, string> {
   return headers;
 }
 
-async function fetchTunnelModels(
+function sanitizeTunnelNodes(
   providerId: 'colab' | 'kaggle',
-  baseUrl: string
+  rawNodes: unknown
+): TunnelNode[] {
+  if (!Array.isArray(rawNodes)) return [];
+  return rawNodes
+    .filter((n): n is Partial<TunnelNode> => typeof n === 'object' && n !== null)
+    .map((n, idx) => ({
+      id: typeof n.id === 'string' && n.id.trim() ? n.id.trim() : `${providerId}-${idx + 1}`,
+      providerId,
+      label:
+        typeof n.label === 'string' && n.label.trim()
+          ? n.label.trim().slice(0, 60)
+          : `${providerId === 'colab' ? 'Colab' : 'Kaggle'} Account ${idx + 1}`,
+      url: typeof n.url === 'string' ? cleanRawTunnelInput(n.url) : '',
+      enabled: typeof n.enabled === 'boolean' ? n.enabled : true,
+      priority: typeof n.priority === 'number' ? n.priority : idx,
+    }))
+    .filter((n) => Boolean(n.url))
+    .sort((a, b) => a.priority - b.priority);
+}
+
+function getEffectiveTunnelNodes(
+  providerId: 'colab' | 'kaggle',
+  overrideNodes?: TunnelNode[],
+  overrideSingleUrl?: string
+): TunnelNode[] {
+  if (overrideSingleUrl && overrideSingleUrl.trim()) {
+    return [
+      {
+        id: `${providerId}-override`,
+        providerId,
+        label: `${providerId === 'colab' ? 'Colab' : 'Kaggle'} Selected`,
+        url: overrideSingleUrl.trim(),
+        enabled: true,
+        priority: 0,
+      },
+    ];
+  }
+  if (overrideNodes && overrideNodes.length > 0) {
+    return overrideNodes.filter((n) => n.enabled && n.url.trim()).sort((a, b) => a.priority - b.priority);
+  }
+  const stored = providerId === 'colab' ? activeRouting.colabTunnels : activeRouting.kaggleTunnels;
+  const enabledStored = stored.filter((n) => n.enabled && n.url.trim()).sort((a, b) => a.priority - b.priority);
+  if (enabledStored.length > 0) return enabledStored;
+
+  const legacySingle = (
+    providerId === 'colab'
+      ? activeRouting.colabTunnelHost || process.env.COLAB_TUNNEL_URL || ''
+      : activeRouting.kaggleTunnelHost || process.env.KAGGLE_TUNNEL_URL || ''
+  ).trim();
+  if (legacySingle) {
+    return [
+      {
+        id: `${providerId}-1`,
+        providerId,
+        label: `${providerId === 'colab' ? 'Colab' : 'Kaggle'} Account 1`,
+        url: legacySingle,
+        enabled: true,
+        priority: 0,
+      },
+    ];
+  }
+  return parseEnvTunnels(providerId);
+}
+
+interface OllamaInventoryItem {
+  id: string;
+  sizeLabel: string;
+  contextWindow: string;
+}
+
+interface OllamaNodeInventory {
+  reachable: boolean;
+  isHtml: boolean;
+  httpStatus: number | null;
+  latencyMs: number | null;
+  models: OllamaInventoryItem[];
+  source: 'ollama_tags' | 'openai_models' | 'none';
+}
+
+function formatBytesGiB(bytes?: number): string {
+  if (!bytes || typeof bytes !== 'number' || bytes <= 0) return '';
+  const gb = bytes / (1024 * 1024 * 1024);
+  return gb >= 1 ? `${gb.toFixed(1)} GB` : `${Math.round(bytes / (1024 * 1024))} MB`;
+}
+
+async function fetchOllamaNodeInventory(rawUrl: string): Promise<OllamaNodeInventory> {
+  const cleaned = cleanRawTunnelInput(rawUrl);
+  if (!isSafePublicHttpsUrl(cleaned)) {
+    return { reachable: false, isHtml: false, httpStatus: null, latencyMs: null, models: [], source: 'none' };
+  }
+
+  const trimmedOpenAi = normalizeTunnelOpenAiBase(cleaned);
+  const headers = buildTunnelHeaders(process.env.TUNNEL_BEARER_TOKEN || '');
+  let origin = cleaned;
+  try {
+    origin = new URL(trimmedOpenAi).origin;
+  } catch {
+    // keep cleaned
+  }
+
+  // Query native Ollama `ollama list` endpoint (/api/tags) and OpenAI /v1/models concurrently
+  const [tagsRes, modelsRes] = await Promise.allSettled([
+    timedFetch(`${origin}/api/tags`, { headers }, 8000),
+    timedFetch(`${trimmedOpenAi}/models`, { headers }, 8000),
+  ]);
+
+  if (tagsRes.status === 'fulfilled') {
+    const { res, latencyMs } = tagsRes.value;
+    const contentType = res.headers.get('content-type') || '';
+    if (res.ok && !contentType.includes('text/html')) {
+      try {
+        const json = (await res.json()) as {
+          models?: Array<{
+            name?: string;
+            model?: string;
+            size?: number;
+            details?: { parameter_size?: string; quantization_level?: string };
+          }>;
+        };
+        if (Array.isArray(json.models)) {
+          const items: OllamaInventoryItem[] = json.models
+            .map((m) => {
+              const id = (m.name || m.model || '').trim();
+              if (!id) return null;
+              const parts = [
+                m.details?.parameter_size,
+                m.details?.quantization_level,
+                formatBytesGiB(m.size),
+              ].filter(Boolean);
+              return {
+                id,
+                sizeLabel: parts.join(' · ') || 'Ollama',
+                contextWindow: 'Dynamic',
+              };
+            })
+            .filter((x): x is OllamaInventoryItem => x !== null);
+          return {
+            reachable: true,
+            isHtml: false,
+            httpStatus: res.status,
+            latencyMs,
+            models: items,
+            source: 'ollama_tags',
+          };
+        }
+      } catch {
+        // fall through to /v1/models
+      }
+    }
+  }
+
+  if (modelsRes.status === 'fulfilled') {
+    const { res, latencyMs } = modelsRes.value;
+    const contentType = res.headers.get('content-type') || '';
+    if (res.ok && contentType.includes('text/html')) {
+      return { reachable: false, isHtml: true, httpStatus: res.status, latencyMs, models: [], source: 'none' };
+    }
+    if (res.ok) {
+      try {
+        const json = (await res.json()) as { data?: Array<{ id?: string }> };
+        const items: OllamaInventoryItem[] = (json.data || [])
+          .map((m) => m.id?.trim())
+          .filter((id): id is string => Boolean(id))
+          .map((id) => ({ id, sizeLabel: 'OpenAI API', contextWindow: 'Dynamic' }));
+        return {
+          reachable: true,
+          isHtml: false,
+          httpStatus: res.status,
+          latencyMs,
+          models: items,
+          source: 'openai_models',
+        };
+      } catch {
+        // ignore JSON parse error
+      }
+    }
+    return { reachable: false, isHtml: contentType.includes('text/html'), httpStatus: res.status, latencyMs, models: [], source: 'none' };
+  }
+
+  if (tagsRes.status === 'fulfilled') {
+    const { res, latencyMs } = tagsRes.value;
+    const contentType = res.headers.get('content-type') || '';
+    return {
+      reachable: false,
+      isHtml: contentType.includes('text/html'),
+      httpStatus: res.status,
+      latencyMs,
+      models: [],
+      source: 'none',
+    };
+  }
+
+  return { reachable: false, isHtml: false, httpStatus: null, latencyMs: null, models: [], source: 'none' };
+}
+
+function matchInstalledOllamaModel(
+  installed: OllamaInventoryItem[],
+  requestedId: string
+): OllamaInventoryItem | undefined {
+  const reqNorm = requestedId.trim().toLowerCase();
+  return installed.find((m) => {
+    const mNorm = m.id.trim().toLowerCase();
+    return (
+      mNorm === reqNorm ||
+      mNorm.replace(/:latest$/, '') === reqNorm.replace(/:latest$/, '')
+    );
+  });
+}
+
+async function fetchSingleTunnelNodeModels(
+  node: TunnelNode
+): Promise<{ models: DiscoveredModel[]; reachable: boolean; detail: string }> {
+  const rawTrimmed = cleanRawTunnelInput(node.url);
+  if (!isSafePublicHttpsUrl(rawTrimmed)) {
+    return { models: [], reachable: false, detail: `${node.label}: invalid https:// URL` };
+  }
+
+  const inv = await fetchOllamaNodeInventory(rawTrimmed);
+  if (inv.reachable && inv.models.length > 0) {
+    return {
+      models: inv.models.map((item) => ({
+        id: item.id,
+        label: `${formatModelLabel(item.id)} (${node.label})`,
+        providerId: node.providerId,
+        contextWindow: item.contextWindow,
+        speedNote: `${item.sizeLabel} · ${node.label}`,
+        rateCeiling: node.providerId === 'colab' ? 'Session active' : '30 hrs/wk pool',
+        bestFor: `Live ollama list on ${node.label}`,
+        streamRequiredOnVercel: true,
+        source: 'live_api',
+        nodeLabel: node.label,
+      })),
+      reachable: true,
+      detail: `${node.label}: ${inv.models.length} model(s) in ollama list`,
+    };
+  }
+
+  if (inv.reachable && inv.models.length === 0) {
+    return {
+      models: [],
+      reachable: true,
+      detail: `${node.label}: online, but ollama list is empty`,
+    };
+  }
+
+  return {
+    models: [],
+    reachable: false,
+    detail: `${node.label}: unreachable`,
+  };
+}
+
+async function fetchTunnelPoolModels(
+  providerId: 'colab' | 'kaggle',
+  nodes: TunnelNode[]
 ): Promise<{ models: DiscoveredModel[]; status: ProviderSyncResult['status']; detail: string }> {
-  const rawTrimmed = baseUrl.trim().replace(/\/+$/, '');
-  if (!rawTrimmed) {
+  if (nodes.length === 0) {
     return {
       models: SEED_MODELS[providerId],
       status: 'fallback_seed',
-      detail: `No ${providerId} tunnel URL set yet (showing default template models).`,
+      detail: `No ${providerId} tunnel accounts configured yet (showing default template models).`,
     };
   }
-  if (!isSafePublicHttpsUrl(rawTrimmed)) {
+
+  const settled = await Promise.all(nodes.map((n) => fetchSingleTunnelNodeModels(n)));
+  const onlineCount = settled.filter((s) => s.reachable).length;
+
+  // Merge and deduplicate models by id while preserving node coverage notes
+  const mergedMap = new Map<string, DiscoveredModel & { _nodes: string[] }>();
+  for (const res of settled) {
+    for (const m of res.models) {
+      const existing = mergedMap.get(m.id);
+      if (!existing) {
+        mergedMap.set(m.id, { ...m, _nodes: m.nodeLabel ? [m.nodeLabel] : [] });
+      } else if (m.nodeLabel && !existing._nodes.includes(m.nodeLabel)) {
+        existing._nodes.push(m.nodeLabel);
+        existing.nodeLabel = existing._nodes.join(', ');
+        existing.speedNote = `Live · ${existing._nodes.length} nodes`;
+        existing.bestFor = `Available on ${existing._nodes.join(', ')}`;
+      }
+    }
+  }
+
+  const mergedModels: DiscoveredModel[] = [...mergedMap.values()].map(({ _nodes, ...rest }) => rest);
+
+  if (mergedModels.length > 0) {
     return {
-      models: SEED_MODELS[providerId],
-      status: 'unreachable',
-      detail: 'Tunnel URL must be a valid public https:// endpoint.',
+      models: mergedModels,
+      status: 'live_synced',
+      detail: `Synced ${mergedModels.length} live model(s) across ${onlineCount}/${nodes.length} ${providerId} account(s).`,
     };
-  }
-
-  const trimmed = normalizeTunnelOpenAiBase(rawTrimmed);
-  const headers = buildTunnelHeaders(process.env.TUNNEL_BEARER_TOKEN || '');
-
-  try {
-    const { res } = await timedFetch(`${trimmed}/models`, { headers }, 5500);
-    if (res.ok) {
-      const json = (await res.json()) as { data?: Array<{ id?: string }> };
-      const ids = (json.data || []).map((m) => m.id).filter((id): id is string => Boolean(id));
-      if (ids.length > 0) {
-        return {
-          models: ids.map((id) => ({
-            id,
-            label: `${formatModelLabel(id)} (${providerId === 'colab' ? 'Colab' : 'Kaggle'})`,
-            providerId,
-            contextWindow: 'Dynamic',
-            speedNote: 'Live Tunnel',
-            rateCeiling: providerId === 'colab' ? 'Session active' : '30 hrs/wk pool',
-            bestFor: 'Discovered automatically from running notebook tunnel',
-            streamRequiredOnVercel: true,
-            source: 'live_api',
-          })),
-          status: 'live_synced',
-          detail: `Synced ${ids.length} live model(s) from ${providerId} /models.`,
-        };
-      }
-    }
-  } catch {
-    // try Ollama tags below
-  }
-
-  try {
-    const origin = new URL(trimmed).origin;
-    const { res } = await timedFetch(`${origin}/api/tags`, { headers }, 5500);
-    if (res.ok) {
-      const json = (await res.json()) as { models?: Array<{ name?: string }> };
-      const ids = (json.models || []).map((m) => m.name).filter((id): id is string => Boolean(id));
-      if (ids.length > 0) {
-        return {
-          models: ids.map((id) => ({
-            id,
-            label: `${formatModelLabel(id)} (${providerId === 'colab' ? 'Colab' : 'Kaggle'})`,
-            providerId,
-            contextWindow: 'Dynamic',
-            speedNote: 'Live Ollama',
-            rateCeiling: providerId === 'colab' ? 'Session active' : '30 hrs/wk pool',
-            bestFor: 'Discovered automatically from Ollama /api/tags',
-            streamRequiredOnVercel: true,
-            source: 'live_api',
-          })),
-          status: 'live_synced',
-          detail: `Synced ${ids.length} live Ollama model(s) from ${providerId}.`,
-        };
-      }
-    }
-  } catch {
-    // unreachable
   }
 
   return {
     models: SEED_MODELS[providerId],
     status: 'unreachable',
-    detail: `${providerId} tunnel unreachable right now (notebook may be asleep).`,
+    detail: `0/${nodes.length} ${providerId} account tunnel(s) reachable right now.`,
   };
 }
 
 async function syncAllProviderModels(options: {
   colabTunnelUrl?: string;
   kaggleTunnelUrl?: string;
+  colabTunnels?: TunnelNode[];
+  kaggleTunnels?: TunnelNode[];
   autoHeal?: boolean;
 } = {}) {
   const now = new Date().toISOString();
@@ -570,10 +835,8 @@ async function syncAllProviderModels(options: {
     };
   }
 
-  const colabRes = await fetchTunnelModels(
-    'colab',
-    options.colabTunnelUrl ?? activeRouting.colabTunnelHost ?? process.env.COLAB_TUNNEL_URL ?? ''
-  );
+  const colabNodes = getEffectiveTunnelNodes('colab', options.colabTunnels, options.colabTunnelUrl);
+  const colabRes = await fetchTunnelPoolModels('colab', colabNodes);
   syncResults.colab = {
     providerId: 'colab',
     status: colabRes.status,
@@ -584,10 +847,8 @@ async function syncAllProviderModels(options: {
     detail: colabRes.detail,
   };
 
-  const kaggleRes = await fetchTunnelModels(
-    'kaggle',
-    options.kaggleTunnelUrl ?? activeRouting.kaggleTunnelHost ?? process.env.KAGGLE_TUNNEL_URL ?? ''
-  );
+  const kaggleNodes = getEffectiveTunnelNodes('kaggle', options.kaggleTunnels, options.kaggleTunnelUrl);
+  const kaggleRes = await fetchTunnelPoolModels('kaggle', kaggleNodes);
   syncResults.kaggle = {
     providerId: 'kaggle',
     status: kaggleRes.status,
@@ -673,41 +934,57 @@ async function syncAllProviderModels(options: {
   };
 }
 
-function resolveProviderTarget(providerId: string, tunnelUrlOverride?: string) {
+function resolveProviderTargets(providerId: string, tunnelUrlOverride?: string) {
   if (providerId === 'nvidia') {
-    return {
-      endpoint: 'https://integrate.api.nvidia.com/v1/chat/completions',
-      authEnvName: 'NVIDIA_API_KEY',
-      token: process.env.NVIDIA_API_KEY || '',
-      configured: Boolean(process.env.NVIDIA_API_KEY),
-    };
+    return [
+      {
+        endpoint: 'https://integrate.api.nvidia.com/v1/chat/completions',
+        authEnvName: 'NVIDIA_API_KEY',
+        token: process.env.NVIDIA_API_KEY || '',
+        configured: Boolean(process.env.NVIDIA_API_KEY),
+        nodeLabel: 'NVIDIA NIM',
+      },
+    ];
   }
   if (providerId === 'github') {
-    return {
-      endpoint: 'https://models.inference.ai.azure.com/chat/completions',
-      authEnvName: 'GITHUB_TOKEN',
-      token: process.env.GITHUB_TOKEN || '',
-      configured: Boolean(process.env.GITHUB_TOKEN),
-    };
+    return [
+      {
+        endpoint: 'https://models.inference.ai.azure.com/chat/completions',
+        authEnvName: 'GITHUB_TOKEN',
+        token: process.env.GITHUB_TOKEN || '',
+        configured: Boolean(process.env.GITHUB_TOKEN),
+        nodeLabel: 'GitHub Models',
+      },
+    ];
   }
-  if (providerId === 'colab') {
-    const effectiveUrl = (tunnelUrlOverride || activeRouting.colabTunnelHost || process.env.COLAB_TUNNEL_URL || '').trim();
-    const base = normalizeTunnelOpenAiBase(effectiveUrl || 'https://your-colab-tunnel.ngrok-free.app/v1');
-    return {
-      endpoint: `${base}/chat/completions`,
-      authEnvName: 'COLAB_TUNNEL_URL + TUNNEL_BEARER_TOKEN',
-      token: process.env.TUNNEL_BEARER_TOKEN || '',
-      configured: Boolean(effectiveUrl && isSafePublicHttpsUrl(effectiveUrl)),
-    };
+  const prov = providerId === 'colab' ? 'colab' : 'kaggle';
+  const nodes = getEffectiveTunnelNodes(prov, undefined, tunnelUrlOverride);
+  if (nodes.length === 0) {
+    const placeholder =
+      prov === 'colab'
+        ? 'https://your-colab-tunnel.ngrok-free.app/v1'
+        : 'https://your-kaggle-tunnel.trycloudflare.com/v1';
+    return [
+      {
+        endpoint: `${placeholder}/chat/completions`,
+        authEnvName: `${prov === 'colab' ? 'COLAB_TUNNEL_URLS' : 'KAGGLE_TUNNEL_URLS'} + TUNNEL_BEARER_TOKEN`,
+        token: process.env.TUNNEL_BEARER_TOKEN || '',
+        configured: false,
+        nodeLabel: `${prov === 'colab' ? 'Colab' : 'Kaggle'} Account 1`,
+      },
+    ];
   }
-  const effectiveUrl = (tunnelUrlOverride || activeRouting.kaggleTunnelHost || process.env.KAGGLE_TUNNEL_URL || '').trim();
-  const base = normalizeTunnelOpenAiBase(effectiveUrl || 'https://your-kaggle-tunnel.trycloudflare.com/v1');
-  return {
-    endpoint: `${base}/chat/completions`,
-    authEnvName: 'KAGGLE_TUNNEL_URL + TUNNEL_BEARER_TOKEN',
+  return nodes.map((node) => ({
+    endpoint: `${normalizeTunnelOpenAiBase(node.url)}/chat/completions`,
+    authEnvName: `${prov === 'colab' ? 'COLAB_TUNNEL_URLS' : 'KAGGLE_TUNNEL_URLS'} + TUNNEL_BEARER_TOKEN`,
     token: process.env.TUNNEL_BEARER_TOKEN || '',
-    configured: Boolean(effectiveUrl && isSafePublicHttpsUrl(effectiveUrl)),
-  };
+    configured: isSafePublicHttpsUrl(node.url.trim()),
+    nodeLabel: node.label,
+  }));
+}
+
+function resolveProviderTarget(providerId: string, tunnelUrlOverride?: string) {
+  return resolveProviderTargets(providerId, tunnelUrlOverride)[0];
 }
 
 async function callUpstreamChatStreaming(params: {
@@ -947,8 +1224,8 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
         nvidiaConfigured: Boolean(process.env.NVIDIA_API_KEY),
         githubConfigured: Boolean(process.env.GITHUB_TOKEN),
         vercelConfigured: Boolean(process.env.VERCEL_TOKEN),
-        colabConfigured: Boolean(process.env.COLAB_TUNNEL_URL || activeRouting.colabTunnelHost),
-        kaggleConfigured: Boolean(process.env.KAGGLE_TUNNEL_URL || activeRouting.kaggleTunnelHost),
+        colabConfigured: getEffectiveTunnelNodes('colab').length > 0,
+        kaggleConfigured: getEffectiveTunnelNodes('kaggle').length > 0,
         openclawSecretConfigured: Boolean(process.env.OPENCLAW_GATEWAY_SECRET),
       });
       return;
@@ -982,10 +1259,16 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
         if (typeof body.autoSyncMinutes === 'number' && body.autoSyncMinutes >= 0 && body.autoSyncMinutes <= 1440) {
           activeRouting.autoSyncMinutes = body.autoSyncMinutes;
         }
-        if (typeof body.colabTunnelHost === 'string') {
+        if (Array.isArray(body.colabTunnels)) {
+          activeRouting.colabTunnels = sanitizeTunnelNodes('colab', body.colabTunnels);
+          activeRouting.colabTunnelHost = activeRouting.colabTunnels.find((n) => n.enabled)?.url || '';
+        } else if (typeof body.colabTunnelHost === 'string') {
           activeRouting.colabTunnelHost = body.colabTunnelHost.trim();
         }
-        if (typeof body.kaggleTunnelHost === 'string') {
+        if (Array.isArray(body.kaggleTunnels)) {
+          activeRouting.kaggleTunnels = sanitizeTunnelNodes('kaggle', body.kaggleTunnels);
+          activeRouting.kaggleTunnelHost = activeRouting.kaggleTunnels.find((n) => n.enabled)?.url || '';
+        } else if (typeof body.kaggleTunnelHost === 'string') {
           activeRouting.kaggleTunnelHost = body.kaggleTunnelHost.trim();
         }
         activeRouting.updatedAt = new Date().toISOString();
@@ -1006,18 +1289,28 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
         const body = (await readJsonBody(req)) as {
           colabTunnelUrl?: string;
           kaggleTunnelUrl?: string;
+          colabTunnels?: TunnelNode[];
+          kaggleTunnels?: TunnelNode[];
           autoHeal?: boolean;
         };
-        if (typeof body.colabTunnelUrl === 'string') {
+        if (Array.isArray(body.colabTunnels)) {
+          activeRouting.colabTunnels = sanitizeTunnelNodes('colab', body.colabTunnels);
+          activeRouting.colabTunnelHost = activeRouting.colabTunnels.find((n) => n.enabled)?.url || '';
+        } else if (typeof body.colabTunnelUrl === 'string') {
           activeRouting.colabTunnelHost = body.colabTunnelUrl.trim();
         }
-        if (typeof body.kaggleTunnelUrl === 'string') {
+        if (Array.isArray(body.kaggleTunnels)) {
+          activeRouting.kaggleTunnels = sanitizeTunnelNodes('kaggle', body.kaggleTunnels);
+          activeRouting.kaggleTunnelHost = activeRouting.kaggleTunnels.find((n) => n.enabled)?.url || '';
+        } else if (typeof body.kaggleTunnelUrl === 'string') {
           activeRouting.kaggleTunnelHost = body.kaggleTunnelUrl.trim();
         }
         const autoHealQuery = parsedUrl.searchParams.get('autoHeal');
         const payload = await syncAllProviderModels({
           colabTunnelUrl: body.colabTunnelUrl,
           kaggleTunnelUrl: body.kaggleTunnelUrl,
+          colabTunnels: Array.isArray(body.colabTunnels) ? activeRouting.colabTunnels : undefined,
+          kaggleTunnels: Array.isArray(body.kaggleTunnels) ? activeRouting.kaggleTunnels : undefined,
           autoHeal: body.autoHeal ?? (autoHealQuery === 'true' ? true : undefined),
         });
         sendJson(res, 200, payload);
@@ -1037,6 +1330,8 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
       const body = (await readJsonBody(req)) as {
         provider?: 'colab' | 'kaggle';
         tunnelUrl?: string;
+        accountLabel?: string;
+        nodeId?: string;
         activate?: boolean;
       };
 
@@ -1049,12 +1344,48 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
         return;
       }
 
-      const cleanUrl = body.tunnelUrl.trim().replace(/\/+$/, '');
-      const normalizedV1 = cleanUrl.endsWith('/v1') ? cleanUrl : `${cleanUrl}/v1`;
-      if (body.provider === 'colab') {
-        activeRouting.colabTunnelHost = normalizedV1;
+      const normalizedV1 = normalizeTunnelOpenAiBase(body.tunnelUrl);
+      const listKey = body.provider === 'colab' ? 'colabTunnels' : 'kaggleTunnels';
+      const existingList = [...activeRouting[listKey]];
+      const defaultPrefix = body.provider === 'colab' ? 'Colab Account' : 'Kaggle Account';
+      const targetLabel = typeof body.accountLabel === 'string' && body.accountLabel.trim()
+        ? body.accountLabel.trim().slice(0, 60)
+        : `${defaultPrefix} ${existingList.length > 0 ? existingList.length + 1 : 1}`;
+
+      const matchIdx = existingList.findIndex(
+        (n) =>
+          (body.nodeId && n.id === body.nodeId) ||
+          (body.accountLabel && n.label.toLowerCase() === targetLabel.toLowerCase()) ||
+          normalizeTunnelOpenAiBase(n.url) === normalizedV1
+      );
+
+      if (matchIdx !== -1) {
+        existingList[matchIdx] = {
+          ...existingList[matchIdx],
+          label: typeof body.accountLabel === 'string' && body.accountLabel.trim()
+            ? targetLabel
+            : existingList[matchIdx].label,
+          url: normalizedV1,
+          enabled: true,
+        };
       } else {
-        activeRouting.kaggleTunnelHost = normalizedV1;
+        existingList.push({
+          id: typeof body.nodeId === 'string' && body.nodeId.trim()
+            ? body.nodeId.trim()
+            : `${body.provider}-${Date.now().toString(36)}`,
+          providerId: body.provider,
+          label: targetLabel,
+          url: normalizedV1,
+          enabled: true,
+          priority: existingList.length,
+        });
+      }
+
+      activeRouting[listKey] = existingList;
+      if (body.provider === 'colab') {
+        activeRouting.colabTunnelHost = existingList.find((n) => n.enabled)?.url || normalizedV1;
+      } else {
+        activeRouting.kaggleTunnelHost = existingList.find((n) => n.enabled)?.url || normalizedV1;
       }
 
       const syncResult = await syncAllProviderModels();
@@ -1069,7 +1400,9 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
 
       sendJson(res, 200, {
         registered: body.provider,
+        accountLabel: targetLabel,
         tunnelUrl: normalizedV1,
+        poolSize: existingList.length,
         routing: activeRouting,
         discoveredCount: syncResult.models.filter((m) => m.providerId === body.provider).length,
       });
@@ -1080,6 +1413,8 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
       const body = (await readJsonBody(req)) as {
         colabTunnelUrl?: string;
         kaggleTunnelUrl?: string;
+        colabTunnels?: TunnelNode[];
+        kaggleTunnels?: TunnelNode[];
       };
 
       const results: Record<
@@ -1089,6 +1424,20 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
           latencyMs: number | null;
           detail: string;
           rateLimit?: { remaining: number; limit: number; resetAt: string };
+        }
+      > = {};
+
+      const nodeResults: Record<
+        string,
+        {
+          id: string;
+          providerId: 'colab' | 'kaggle';
+          label: string;
+          url: string;
+          status: 'reachable' | 'unreachable';
+          latencyMs: number | null;
+          detail: string;
+          installedModels?: Array<{ id: string; sizeLabel?: string }>;
         }
       > = {};
 
@@ -1189,77 +1538,122 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
         };
       }
 
-      const colabUrl = (body.colabTunnelUrl || activeRouting.colabTunnelHost || process.env.COLAB_TUNNEL_URL || '').trim();
-      if (!colabUrl) {
-        results.colab = {
-          status: 'unconfigured',
-          latencyMs: null,
-          detail: 'No Colab ngrok or Cloudflare tunnel URL configured yet.',
-        };
-      } else if (!isSafePublicHttpsUrl(colabUrl)) {
-        results.colab = {
-          status: 'unreachable',
-          latencyMs: null,
-          detail: 'Tunnel URL must be a valid public https:// endpoint.',
-        };
-      } else {
-        try {
-          const target = `${normalizeTunnelOpenAiBase(colabUrl)}/models`;
-          const { res: colabRes, latencyMs } = await timedFetch(target, {
-            headers: buildTunnelHeaders(process.env.TUNNEL_BEARER_TOKEN || ''),
-          });
-          results.colab = {
-            status: colabRes.ok ? 'reachable' : 'unreachable',
-            latencyMs,
-            detail: colabRes.ok
-              ? 'Colab tunnel /v1/models responded.'
-              : `Colab tunnel returned HTTP ${colabRes.status} (session may be asleep).`,
-          };
-        } catch {
-          results.colab = {
-            status: 'unreachable',
+      async function probeTunnelPool(
+        providerId: 'colab' | 'kaggle',
+        overrideList?: TunnelNode[],
+        overrideSingle?: string
+      ) {
+        const nodes = getEffectiveTunnelNodes(providerId, overrideList, overrideSingle);
+        if (nodes.length === 0) {
+          results[providerId] = {
+            status: 'unconfigured',
             latencyMs: null,
-            detail: 'Colab tunnel unreachable (notebook offline or timed out).',
+            detail: `No ${providerId === 'colab' ? 'Colab' : 'Kaggle'} ngrok or Cloudflare tunnel accounts configured yet.`,
           };
+          return;
         }
+
+        const checked = await Promise.all(
+          nodes.map(async (node) => {
+            const cleanedUrl = cleanRawTunnelInput(node.url);
+            if (!isSafePublicHttpsUrl(cleanedUrl)) {
+              const entry = {
+                id: node.id,
+                providerId,
+                label: node.label,
+                url: cleanedUrl || node.url,
+                status: 'unreachable' as const,
+                latencyMs: null,
+                detail: 'Must be a valid public https:// URL (not url= prefix or localhost).',
+              };
+              nodeResults[node.id] = entry;
+              return entry;
+            }
+            if (cleanedUrl.includes('colab.googleusercontent.com')) {
+              const entry = {
+                id: node.id,
+                providerId,
+                label: node.label,
+                url: cleanedUrl,
+                status: 'unreachable' as const,
+                latencyMs: null,
+                detail: 'proxyPort URL is private to your browser; paste the ngrok.log URL instead.',
+              };
+              nodeResults[node.id] = entry;
+              return entry;
+            }
+            try {
+              const inv = await fetchOllamaNodeInventory(cleanedUrl);
+              let detail = `HTTP ${inv.httpStatus ?? 'err'} (notebook asleep or restarting)`;
+              if (inv.isHtml) {
+                detail = 'Returned HTML instead of Ollama JSON — check you used port 11434 ngrok.log, not UI port 8008.';
+              } else if (inv.httpStatus === 404 && !inv.reachable) {
+                detail = 'HTTP 404 — make sure this is the Ollama tunnel (port 11434), not UI log server (port 8008).';
+              } else if (inv.httpStatus === 403) {
+                detail = 'HTTP 403 — start ngrok with --host-header="localhost:11434".';
+              } else if (inv.reachable) {
+                detail =
+                  inv.models.length > 0
+                    ? `Online (${inv.latencyMs} ms) · ${inv.models.length} in ollama list`
+                    : `Online (${inv.latencyMs} ms) · ollama list is empty`;
+              }
+              const entry = {
+                id: node.id,
+                providerId,
+                label: node.label,
+                url: cleanedUrl,
+                status: (inv.reachable ? 'reachable' : 'unreachable') as 'reachable' | 'unreachable',
+                latencyMs: inv.latencyMs,
+                detail,
+                installedModels: inv.models.map((m) => ({ id: m.id, sizeLabel: m.sizeLabel })),
+              };
+              nodeResults[node.id] = entry;
+              return entry;
+            } catch {
+              const entry = {
+                id: node.id,
+                providerId,
+                label: node.label,
+                url: node.url,
+                status: 'unreachable' as const,
+                latencyMs: null,
+                detail: 'Offline or timed out',
+              };
+              nodeResults[node.id] = entry;
+              return entry;
+            }
+          })
+        );
+
+        const online = checked.filter((c) => c.status === 'reachable');
+        const minLatency = online.length > 0
+          ? Math.min(...online.map((o) => o.latencyMs ?? 9999))
+          : null;
+
+        results[providerId] = {
+          status: online.length > 0 ? 'reachable' : 'unreachable',
+          latencyMs: minLatency,
+          detail:
+            online.length > 0
+              ? `${online.length}/${checked.length} ${providerId === 'colab' ? 'Colab' : 'Kaggle'} account(s) reachable (${online.map((o) => o.label).join(', ')}).`
+              : `0/${checked.length} ${providerId === 'colab' ? 'Colab' : 'Kaggle'} account(s) reachable right now.`,
+        };
       }
 
-      const kaggleUrl = (body.kaggleTunnelUrl || activeRouting.kaggleTunnelHost || process.env.KAGGLE_TUNNEL_URL || '').trim();
-      if (!kaggleUrl) {
-        results.kaggle = {
-          status: 'unconfigured',
-          latencyMs: null,
-          detail: 'No Kaggle Cloudflare/ngrok tunnel URL configured yet.',
-        };
-      } else if (!isSafePublicHttpsUrl(kaggleUrl)) {
-        results.kaggle = {
-          status: 'unreachable',
-          latencyMs: null,
-          detail: 'Tunnel URL must be a valid public https:// endpoint.',
-        };
-      } else {
-        try {
-          const target = `${normalizeTunnelOpenAiBase(kaggleUrl)}/models`;
-          const { res: kagRes, latencyMs } = await timedFetch(target, {
-            headers: buildTunnelHeaders(process.env.TUNNEL_BEARER_TOKEN || ''),
-          });
-          results.kaggle = {
-            status: kagRes.ok ? 'reachable' : 'unreachable',
-            latencyMs,
-            detail: kagRes.ok
-              ? 'Kaggle 2xT4 tunnel /v1/models responded.'
-              : `Kaggle tunnel returned HTTP ${kagRes.status} (notebook may be idle).`,
-          };
-        } catch {
-          results.kaggle = {
-            status: 'unreachable',
-            latencyMs: null,
-            detail: 'Kaggle tunnel unreachable (notebook offline or timed out).',
-          };
-        }
-      }
+      await Promise.all([
+        probeTunnelPool(
+          'colab',
+          Array.isArray(body.colabTunnels) ? sanitizeTunnelNodes('colab', body.colabTunnels) : undefined,
+          body.colabTunnelUrl
+        ),
+        probeTunnelPool(
+          'kaggle',
+          Array.isArray(body.kaggleTunnels) ? sanitizeTunnelNodes('kaggle', body.kaggleTunnels) : undefined,
+          body.kaggleTunnelUrl
+        ),
+      ]);
 
-      sendJson(res, 200, { probedAt: new Date().toISOString(), results });
+      sendJson(res, 200, { probedAt: new Date().toISOString(), results, nodeResults });
       return;
     }
 
@@ -1281,7 +1675,8 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
       const timeoutBudgetMs = body.fluidCompute !== false ? 60000 : 10000;
       const allowAutoFallback = body.autoFallback !== false;
 
-      const target = resolveProviderTarget(providerId, body.tunnelUrl);
+      const primaryTargets = resolveProviderTargets(providerId, body.tunnelUrl);
+      const target = primaryTargets[0];
 
       const requestPayload = {
         model: modelId,
@@ -1294,7 +1689,8 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
         stream: true,
       };
 
-      if (!target.configured) {
+      const anyConfigured = primaryTargets.some((t) => t.configured);
+      if (!anyConfigured) {
         sendJson(res, 200, {
           mode: 'dry_run',
           httpStatus: null,
@@ -1312,32 +1708,126 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
         return;
       }
 
-      const primaryTimeout = Math.min(timeoutBudgetMs, 18000);
-      const firstAttempt = await callUpstreamChatStreaming({
-        providerId,
-        modelId,
-        endpoint: target.endpoint,
-        token: target.token,
-        prompt,
-        timeoutMs: primaryTimeout,
-      });
+      // For Colab/Kaggle, inspect live `ollama list` (/api/tags) across active nodes so any pulled model works dynamically
+      type PlannedTarget = (typeof primaryTargets)[number] & {
+        resolvedModelId: string;
+        dynamicModelNote?: string;
+        emptyOllama?: boolean;
+      };
 
-      if (firstAttempt.ok) {
-        sendJson(res, 200, {
-          mode: 'live_success',
-          httpStatus: firstAttempt.httpStatus,
-          latencyMs: firstAttempt.latencyMs,
-          timeoutBudgetMs,
-          withinVercelLimit: firstAttempt.latencyMs < timeoutBudgetMs,
+      let plannedTargets: PlannedTarget[] = primaryTargets
+        .filter((t) => t.configured)
+        .map((t) => ({ ...t, resolvedModelId: modelId }));
+
+      if (providerId === 'colab' || providerId === 'kaggle') {
+        const checked = await Promise.all(
+          plannedTargets.map(async (t) => {
+            const base = t.endpoint.replace(/\/v1\/chat\/completions$/, '');
+            const inv = await fetchOllamaNodeInventory(base);
+            return { t, inv };
+          })
+        );
+
+        const exactMatches: PlannedTarget[] = [];
+        const swappedMatches: PlannedTarget[] = [];
+        const emptyNodes: PlannedTarget[] = [];
+        const fallbackNodes: PlannedTarget[] = [];
+
+        for (const { t, inv } of checked) {
+          if (inv.reachable && inv.models.length > 0) {
+            const matched = matchInstalledOllamaModel(inv.models, modelId);
+            if (matched) {
+              exactMatches.push({ ...t, resolvedModelId: matched.id });
+            } else {
+              const liveId = inv.models[0].id;
+              swappedMatches.push({
+                ...t,
+                resolvedModelId: liveId,
+                dynamicModelNote: `Checked live ollama list on ${t.nodeLabel}: '${modelId}' is not installed, auto-selected '${liveId}' (${inv.models.map((m) => m.id).join(', ')}).`,
+              });
+            }
+          } else if (inv.reachable && inv.models.length === 0) {
+            emptyNodes.push({
+              ...t,
+              resolvedModelId: modelId,
+              emptyOllama: true,
+              dynamicModelNote: `${t.nodeLabel} is online, but ollama list is empty — run !ollama pull <model> in your notebook.`,
+            });
+          } else {
+            fallbackNodes.push({ ...t, resolvedModelId: modelId });
+          }
+        }
+
+        plannedTargets = [...exactMatches, ...swappedMatches, ...emptyNodes, ...fallbackNodes];
+      }
+
+      const isGpuTunnel = providerId === 'colab' || providerId === 'kaggle';
+      const primaryTimeout = isGpuTunnel
+        ? (timeoutBudgetMs >= 50000 ? 48000 : 9000)
+        : Math.min(timeoutBudgetMs, 20000);
+      let firstAttempt = { ok: false, httpStatus: 503, latencyMs: 0, text: 'No configured target' };
+      let firstEndpoint = target.endpoint;
+      let firstResolvedModel = modelId;
+
+      for (let i = 0; i < plannedTargets.length; i++) {
+        const t = plannedTargets[i];
+        if (t.emptyOllama) {
+          const emptyRes = {
+            ok: false,
+            httpStatus: 404,
+            latencyMs: 0,
+            text: t.dynamicModelNote || 'ollama list is empty on connected notebook.',
+          };
+          if (i === 0) {
+            firstAttempt = emptyRes;
+            firstEndpoint = t.endpoint;
+            firstResolvedModel = t.resolvedModelId;
+          }
+          continue;
+        }
+
+        const attempt = await callUpstreamChatStreaming({
           providerId,
-          modelId,
-          endpoint: target.endpoint,
-          authEnvName: target.authEnvName,
-          fallbackChain: activeRouting.fallbackOrder.filter((p) => p !== providerId),
-          requestPayload,
-          responsePreview: firstAttempt.text,
+          modelId: t.resolvedModelId,
+          endpoint: t.endpoint,
+          token: t.token,
+          prompt,
+          timeoutMs: primaryTimeout,
         });
-        return;
+        if (i === 0) {
+          firstAttempt = attempt;
+          firstEndpoint = t.endpoint;
+          firstResolvedModel = t.resolvedModelId;
+        }
+        if (attempt.ok) {
+          const recoveredOnSiblingNode = i > 0;
+          sendJson(res, 200, {
+            mode: 'live_success',
+            recoveredByFallback: recoveredOnSiblingNode,
+            primaryAttemptError: recoveredOnSiblingNode
+              ? `${plannedTargets[0].nodeLabel} failed (${firstAttempt.httpStatus}); failed over to ${t.nodeLabel}`
+              : undefined,
+            dynamicModelNote: t.dynamicModelNote,
+            httpStatus: attempt.httpStatus,
+            latencyMs: attempt.latencyMs,
+            timeoutBudgetMs,
+            withinVercelLimit: attempt.latencyMs < timeoutBudgetMs,
+            providerId,
+            modelId: t.resolvedModelId,
+            endpoint: t.endpoint,
+            authEnvName: t.authEnvName,
+            fallbackChain: activeRouting.fallbackOrder.filter((p) => p !== providerId),
+            requestPayload: { ...requestPayload, model: t.resolvedModelId },
+            responsePreview: attempt.text,
+          });
+          return;
+        }
+        if (!allowAutoFallback) {
+          firstAttempt = attempt;
+          firstEndpoint = t.endpoint;
+          firstResolvedModel = t.resolvedModelId;
+          break;
+        }
       }
 
       if (allowAutoFallback) {
@@ -1364,36 +1854,59 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
         }
 
         for (const cand of candidates) {
-          const fbTarget = resolveProviderTarget(cand.providerId);
-          if (!fbTarget.configured) continue;
+          const fbTargets = resolveProviderTargets(cand.providerId);
+          for (const fbTarget of fbTargets) {
+            if (!fbTarget.configured) continue;
 
-          const fbAttempt = await callUpstreamChatStreaming({
-            providerId: cand.providerId,
-            modelId: cand.modelId,
-            endpoint: fbTarget.endpoint,
-            token: fbTarget.token,
-            prompt,
-            timeoutMs: 15000,
-          });
+            let fbModelId = cand.modelId;
+            let fbDynamicNote: string | undefined;
+            if (cand.providerId === 'colab' || cand.providerId === 'kaggle') {
+              const inv = await fetchOllamaNodeInventory(
+                fbTarget.endpoint.replace(/\/v1\/chat\/completions$/, '')
+              );
+              if (inv.reachable && inv.models.length > 0) {
+                const matched = matchInstalledOllamaModel(inv.models, fbModelId);
+                if (matched) {
+                  fbModelId = matched.id;
+                } else {
+                  fbDynamicNote = `Resolved fallback model from ${fbTarget.nodeLabel} ollama list: ${inv.models[0].id}`;
+                  fbModelId = inv.models[0].id;
+                }
+              }
+            }
 
-          if (fbAttempt.ok) {
-            sendJson(res, 200, {
-              mode: 'live_success',
-              recoveredByFallback: true,
-              primaryAttemptError: `${providerId}/${modelId} returned HTTP ${firstAttempt.httpStatus}: ${firstAttempt.text}`,
-              httpStatus: fbAttempt.httpStatus,
-              latencyMs: fbAttempt.latencyMs,
-              timeoutBudgetMs,
-              withinVercelLimit: fbAttempt.latencyMs < timeoutBudgetMs,
+            const fbIsGpu = cand.providerId === 'colab' || cand.providerId === 'kaggle';
+            const fbAttempt = await callUpstreamChatStreaming({
               providerId: cand.providerId,
-              modelId: cand.modelId,
+              modelId: fbModelId,
               endpoint: fbTarget.endpoint,
-              authEnvName: fbTarget.authEnvName,
-              fallbackChain: activeRouting.fallbackOrder.filter((p) => p !== cand.providerId),
-              requestPayload: { ...requestPayload, model: cand.modelId },
-              responsePreview: fbAttempt.text,
+              token: fbTarget.token,
+              prompt,
+              timeoutMs: fbIsGpu
+                ? (timeoutBudgetMs >= 50000 ? 40000 : 8500)
+                : 15000,
             });
-            return;
+
+            if (fbAttempt.ok) {
+              sendJson(res, 200, {
+                mode: 'live_success',
+                recoveredByFallback: true,
+                primaryAttemptError: `${providerId}/${firstResolvedModel} returned HTTP ${firstAttempt.httpStatus}: ${firstAttempt.text}`,
+                dynamicModelNote: fbDynamicNote,
+                httpStatus: fbAttempt.httpStatus,
+                latencyMs: fbAttempt.latencyMs,
+                timeoutBudgetMs,
+                withinVercelLimit: fbAttempt.latencyMs < timeoutBudgetMs,
+                providerId: cand.providerId,
+                modelId: fbModelId,
+                endpoint: fbTarget.endpoint,
+                authEnvName: fbTarget.authEnvName,
+                fallbackChain: activeRouting.fallbackOrder.filter((p) => p !== cand.providerId),
+                requestPayload: { ...requestPayload, model: fbModelId },
+                responsePreview: fbAttempt.text,
+              });
+              return;
+            }
           }
         }
       }
@@ -1405,11 +1918,11 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
         timeoutBudgetMs,
         withinVercelLimit: firstAttempt.latencyMs < timeoutBudgetMs,
         providerId,
-        modelId,
-        endpoint: target.endpoint,
+        modelId: firstResolvedModel,
+        endpoint: firstEndpoint,
         authEnvName: target.authEnvName,
         fallbackChain: activeRouting.fallbackOrder.filter((p) => p !== providerId),
-        requestPayload,
+        requestPayload: { ...requestPayload, model: firstResolvedModel },
         responsePreview: firstAttempt.text,
       });
       return;
@@ -1431,98 +1944,86 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
       const defaultModels: Record<string, string> = {
         nvidia: activeRouting.primaryProvider === 'nvidia'
           ? activeRouting.primaryModel
-          : 'nvidia/nemotron-3.5-super-vl-120b-a12b',
+          : (cachedModels.find((m) => m.providerId === 'nvidia')?.id || 'nvidia/nemotron-3.5-super-vl-120b-a12b'),
         github: activeRouting.primaryProvider === 'github'
           ? activeRouting.primaryModel
-          : 'gpt-4o-mini',
+          : (cachedModels.find((m) => m.providerId === 'github')?.id || 'gpt-4o-mini'),
         colab: activeRouting.primaryProvider === 'colab'
           ? activeRouting.primaryModel
-          : 'qwen3.5:9b',
+          : (cachedModels.find((m) => m.providerId === 'colab')?.id || 'qwen3.5:9b'),
         kaggle: activeRouting.primaryProvider === 'kaggle'
           ? activeRouting.primaryModel
-          : 'qwen2.5-coder:32b-instruct-q4_K_M',
+          : (cachedModels.find((m) => m.providerId === 'kaggle')?.id || 'qwen2.5-coder:32b-instruct-q4_K_M'),
       };
 
       const errors: Array<{ provider: string; reason: string }> = [];
 
       for (const provider of cascade) {
-        let endpoint = '';
-        let token = '';
-        if (provider === 'nvidia') {
-          if (!process.env.NVIDIA_API_KEY) {
-            errors.push({ provider, reason: 'NVIDIA_API_KEY not set' });
+        const targets = resolveProviderTargets(provider);
+        for (const t of targets) {
+          if (!t.configured) {
+            errors.push({ provider: `${provider}:${t.nodeLabel}`, reason: `${t.authEnvName} not configured` });
             continue;
           }
-          endpoint = 'https://integrate.api.nvidia.com/v1/chat/completions';
-          token = process.env.NVIDIA_API_KEY;
-        } else if (provider === 'github') {
-          if (!process.env.GITHUB_TOKEN) {
-            errors.push({ provider, reason: 'GITHUB_TOKEN not set' });
-            continue;
-          }
-          endpoint = 'https://models.inference.ai.azure.com/chat/completions';
-          token = process.env.GITHUB_TOKEN;
-        } else if (provider === 'colab') {
-          const base = (activeRouting.colabTunnelHost || process.env.COLAB_TUNNEL_URL || '').trim();
-          if (!base || !isSafePublicHttpsUrl(base)) {
-            errors.push({ provider, reason: 'COLAB_TUNNEL_URL not configured' });
-            continue;
-          }
-          endpoint = `${normalizeTunnelOpenAiBase(base)}/chat/completions`;
-          token = process.env.TUNNEL_BEARER_TOKEN || '';
-        } else if (provider === 'kaggle') {
-          const base = (activeRouting.kaggleTunnelHost || process.env.KAGGLE_TUNNEL_URL || '').trim();
-          if (!base || !isSafePublicHttpsUrl(base)) {
-            errors.push({ provider, reason: 'KAGGLE_TUNNEL_URL not configured' });
-            continue;
-          }
-          endpoint = `${normalizeTunnelOpenAiBase(base)}/chat/completions`;
-          token = process.env.TUNNEL_BEARER_TOKEN || '';
-        }
 
-        try {
-          const headers: Record<string, string> = {
-            'Content-Type': 'application/json',
-            ...(provider === 'colab' || provider === 'kaggle' ? buildTunnelHeaders(token) : {}),
-          };
-          if (token) headers.Authorization = `Bearer ${token}`;
-          const modelToUse = body.model && provider === activeRouting.primaryProvider
-            ? body.model
-            : defaultModels[provider];
+          try {
+            const headers: Record<string, string> = {
+              'Content-Type': 'application/json',
+              ...(provider === 'colab' || provider === 'kaggle' ? buildTunnelHeaders(t.token) : {}),
+            };
+            if (t.token) headers.Authorization = `Bearer ${t.token}`;
+            let modelToUse = body.model && provider === activeRouting.primaryProvider
+              ? body.model
+              : defaultModels[provider];
 
-          const { res: upstream } = await timedFetch(
-            endpoint,
-            {
-              method: 'POST',
-              headers,
-              body: JSON.stringify({
-                model: modelToUse,
-                messages: body.messages || [{ role: 'user', content: 'Hello' }],
-                max_tokens: body.max_tokens || 600,
-                temperature: body.temperature ?? 0.2,
-                stream: false,
-              }),
-            },
-            activeRouting.fluidCompute ? 45000 : 8500
-          );
+            // Dynamically inspect ollama list for Colab/Kaggle nodes so model swaps never 404
+            if (provider === 'colab' || provider === 'kaggle') {
+              const inv = await fetchOllamaNodeInventory(
+                t.endpoint.replace(/\/v1\/chat\/completions$/, '')
+              );
+              if (inv.reachable && inv.models.length > 0) {
+                const matched = matchInstalledOllamaModel(inv.models, modelToUse);
+                modelToUse = matched ? matched.id : inv.models[0].id;
+              }
+            }
 
-          if (upstream.ok) {
-            const data = await upstream.json();
-            sendJson(res, 200, data, {
-              'X-OpenClaw-Provider': provider,
-              'X-OpenClaw-Model': modelToUse,
+            const { res: upstream } = await timedFetch(
+              t.endpoint,
+              {
+                method: 'POST',
+                headers,
+                body: JSON.stringify({
+                  model: modelToUse,
+                  messages: body.messages || [{ role: 'user', content: 'Hello' }],
+                  max_tokens: body.max_tokens || 600,
+                  temperature: body.temperature ?? 0.2,
+                  stream: false,
+                }),
+              },
+              (provider === 'colab' || provider === 'kaggle')
+                ? (activeRouting.fluidCompute ? 52000 : 9000)
+                : (activeRouting.fluidCompute ? 45000 : 8500)
+            );
+
+            if (upstream.ok) {
+              const data = await upstream.json();
+              sendJson(res, 200, data, {
+                'X-OpenClaw-Provider': provider,
+                'X-OpenClaw-Node': t.nodeLabel,
+                'X-OpenClaw-Model': modelToUse,
+              });
+              return;
+            }
+            if ((upstream.status === 404 || upstream.status === 410) && activeRouting.autoHealModel) {
+              void syncAllProviderModels({ autoHeal: true });
+            }
+            errors.push({ provider: `${provider}:${t.nodeLabel}`, reason: `HTTP ${upstream.status}` });
+          } catch (err) {
+            errors.push({
+              provider: `${provider}:${t.nodeLabel}`,
+              reason: err instanceof Error ? err.message : 'Request failed',
             });
-            return;
           }
-          if ((upstream.status === 404 || upstream.status === 410) && activeRouting.autoHealModel) {
-            void syncAllProviderModels({ autoHeal: true });
-          }
-          errors.push({ provider, reason: `HTTP ${upstream.status}` });
-        } catch (err) {
-          errors.push({
-            provider,
-            reason: err instanceof Error ? err.message : 'Request failed',
-          });
         }
       }
 

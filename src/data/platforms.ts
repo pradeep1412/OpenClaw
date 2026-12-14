@@ -1,6 +1,15 @@
 export type PlatformId = 'vercel' | 'nvidia' | 'github' | 'colab' | 'kaggle';
 export type InferenceProviderId = 'nvidia' | 'github' | 'colab' | 'kaggle';
 
+export interface TunnelNode {
+  id: string;
+  providerId: 'colab' | 'kaggle';
+  label: string;
+  url: string;
+  enabled: boolean;
+  priority: number;
+}
+
 export interface ModelSpec {
   id: string;
   label: string;
@@ -14,6 +23,7 @@ export interface ModelSpec {
   isNew?: boolean;
   healthStatus?: 'healthy' | 'unhealthy' | 'untested';
   lastHttpStatus?: number;
+  nodeLabel?: string;
 }
 
 export interface ProviderSyncInfo {

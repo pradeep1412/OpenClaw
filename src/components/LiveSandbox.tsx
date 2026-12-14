@@ -1,11 +1,12 @@
-import { useState } from 'react';
-import { Play, CheckCircle2, AlertTriangle, Clock } from 'lucide-react';
-import { MODELS, type InferenceProviderId, type ModelSpec } from '../data/platforms';
+import { useEffect, useState } from 'react';
+import { Play, CheckCircle2, AlertTriangle, Clock, RefreshCw } from 'lucide-react';
+import { MODELS, type InferenceProviderId, type ModelSpec, type TunnelNode } from '../data/platforms';
 
 interface SimulationResult {
   mode: 'live_success' | 'live_error' | 'dry_run';
   recoveredByFallback?: boolean;
   primaryAttemptError?: string;
+  dynamicModelNote?: string;
   httpStatus: number | null;
   latencyMs: number | null;
   timeoutBudgetMs: number;
@@ -26,6 +27,9 @@ interface LiveSandboxProps {
   fluidCompute: boolean;
   colabTunnelHost: string;
   kaggleTunnelHost: string;
+  colabTunnels: TunnelNode[];
+  kaggleTunnels: TunnelNode[];
+  onSyncProviderModels?: () => Promise<void> | void;
   onAfterRouteTest?: () => void;
 }
 
@@ -51,27 +55,61 @@ export function LiveSandbox({
   fluidCompute,
   colabTunnelHost,
   kaggleTunnelHost,
+  colabTunnels,
+  kaggleTunnels,
+  onSyncProviderModels,
   onAfterRouteTest,
 }: LiveSandboxProps) {
   const [selectedProvider, setSelectedProvider] =
     useState<InferenceProviderId>(primaryProvider);
   const [selectedModel, setSelectedModel] = useState<string>(primaryModel);
+  const [selectedTunnelUrl, setSelectedTunnelUrl] = useState<string>('pool');
   const [prompt, setPrompt] = useState(PROMPT_PRESETS[0].prompt);
   const [autoFallback, setAutoFallback] = useState(true);
   const [running, setRunning] = useState(false);
+  const [checkingOllama, setCheckingOllama] = useState(false);
   const [result, setResult] = useState<SimulationResult | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const catalog = models.length > 0 ? models : MODELS;
   const providerModels = catalog.filter((m) => m.providerId === selectedProvider);
+  const activePoolNodes = (
+    selectedProvider === 'colab'
+      ? colabTunnels
+      : selectedProvider === 'kaggle'
+      ? kaggleTunnels
+      : []
+  ).filter((n) => n.enabled && n.url.trim());
+
+  // Automatically sync selectedModel whenever live catalog (e.g. ollama list) updates
+  useEffect(() => {
+    if (providerModels.length === 0) return;
+    if (!providerModels.some((m) => m.id === selectedModel)) {
+      setSelectedModel(providerModels[0].id);
+    }
+  }, [providerModels, selectedModel]);
+
+  async function refreshOllamaList() {
+    if (!onSyncProviderModels) return;
+    setCheckingOllama(true);
+    try {
+      await onSyncProviderModels();
+    } finally {
+      setCheckingOllama(false);
+    }
+  }
 
   function handleProviderChange(newProvider: InferenceProviderId) {
     setSelectedProvider(newProvider);
+    setSelectedTunnelUrl('pool');
     if (newProvider === primaryProvider) {
       setSelectedModel(primaryModel);
     } else {
       const first = catalog.find((m) => m.providerId === newProvider);
       if (first) setSelectedModel(first.id);
+    }
+    if (newProvider === 'colab' || newProvider === 'kaggle') {
+      void refreshOllamaList();
     }
   }
 
@@ -80,10 +118,14 @@ export function LiveSandbox({
     setError(null);
     try {
       const tunnelUrl =
-        selectedProvider === 'colab'
-          ? colabTunnelHost
-          : selectedProvider === 'kaggle'
-          ? kaggleTunnelHost
+        selectedProvider === 'colab' || selectedProvider === 'kaggle'
+          ? selectedTunnelUrl !== 'pool'
+            ? selectedTunnelUrl
+            : activePoolNodes.length > 0
+            ? undefined
+            : selectedProvider === 'colab'
+            ? colabTunnelHost || undefined
+            : kaggleTunnelHost || undefined
           : undefined;
 
       const res = await fetch('/api/openclaw/simulate', {
@@ -161,12 +203,25 @@ export function LiveSandbox({
           </div>
 
           <div className="space-y-1.5">
-            <label
-              htmlFor="sandbox-model"
-              className="block text-xs font-medium text-slate-700"
-            >
-              Target Model
-            </label>
+            <div className="flex items-center justify-between gap-2">
+              <label
+                htmlFor="sandbox-model"
+                className="block text-xs font-medium text-slate-700"
+              >
+                Target Model
+              </label>
+              {(selectedProvider === 'colab' || selectedProvider === 'kaggle') && onSyncProviderModels && (
+                <button
+                  type="button"
+                  onClick={() => void refreshOllamaList()}
+                  disabled={checkingOllama}
+                  className="inline-flex items-center gap-1 text-xs font-medium text-teal-700 hover:text-teal-800 disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <RefreshCw className={`w-3 h-3 ${checkingOllama ? 'animate-spin' : ''}`} />
+                  {checkingOllama ? 'Checking ollama list...' : 'Check ollama list'}
+                </button>
+              )}
+            </div>
             <select
               id="sandbox-model"
               value={selectedModel}
@@ -181,6 +236,32 @@ export function LiveSandbox({
             </select>
           </div>
         </div>
+
+        {(selectedProvider === 'colab' || selectedProvider === 'kaggle') && activePoolNodes.length > 0 && (
+          <div className="space-y-1.5">
+            <label
+              htmlFor="sandbox-tunnel-account"
+              className="block text-xs font-medium text-slate-700"
+            >
+              Target Tunnel Account ({activePoolNodes.length} active in pool)
+            </label>
+            <select
+              id="sandbox-tunnel-account"
+              value={selectedTunnelUrl}
+              onChange={(e) => setSelectedTunnelUrl(e.target.value)}
+              className="w-full px-3 py-2 text-xs font-mono bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600"
+            >
+              <option value="pool">
+                Auto Pool Failover ({activePoolNodes.map((n) => n.label).join(' -> ')})
+              </option>
+              {activePoolNodes.map((node) => (
+                <option key={node.id} value={node.url}>
+                  {node.label} ({node.url})
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
 
         {/* Prompt Presets & Textarea */}
         <div className="space-y-2">
@@ -252,12 +333,21 @@ export function LiveSandbox({
       {/* Results Panel */}
       {result && (
         <section className="bg-white border border-slate-200 rounded-xl p-6 space-y-5">
+          {result.dynamicModelNote && (
+            <div className="bg-teal-50 border border-teal-300 rounded-lg px-4 py-3 text-xs text-teal-900">
+              <span className="font-semibold">Dynamic Ollama List Check:</span>{' '}
+              {result.dynamicModelNote}
+            </div>
+          )}
+
           {result.recoveredByFallback && result.primaryAttemptError && (
             <div className="bg-amber-50 border border-amber-300 rounded-lg px-4 py-3 text-xs text-amber-900">
               <span className="font-semibold">Automatic Fallback Rescued Request:</span>{' '}
               {result.primaryAttemptError} — switched automatically to{' '}
               <span className="font-mono font-semibold">
-                {result.providerId}/{result.modelId}
+                {result.modelId.startsWith(`${result.providerId}/`)
+                  ? result.modelId
+                  : `${result.providerId}/${result.modelId}`}
               </span>
               .
             </div>

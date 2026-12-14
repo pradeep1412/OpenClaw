@@ -18,10 +18,11 @@ import {
   type ModelSpec,
   type ProviderSyncInfo,
   type QuotaMetric,
+  type TunnelNode,
 } from './data/platforms';
 import { OverviewRouter, type ProbeEntry } from './components/OverviewRouter';
 import { TopologyView } from './components/TopologyView';
-import { UsageMonitor } from './components/UsageMonitor';
+import { UsageMonitor, type NodeProbeEntry } from './components/UsageMonitor';
 import { ConfigGenerator } from './components/ConfigGenerator';
 import { LiveSandbox } from './components/LiveSandbox';
 import { SetupGuide } from './components/SetupGuide';
@@ -39,6 +40,8 @@ interface PersistedState {
   autoSyncMinutes: number;
   colabTunnelHost: string;
   kaggleTunnelHost: string;
+  colabTunnels: TunnelNode[];
+  kaggleTunnels: TunnelNode[];
   quotas: QuotaMetric[];
   completedSetupSteps: string[];
 }
@@ -55,6 +58,8 @@ const DEFAULT_STATE: PersistedState = {
   autoSyncMinutes: 15,
   colabTunnelHost: '',
   kaggleTunnelHost: '',
+  colabTunnels: [],
+  kaggleTunnels: [],
   quotas: INITIAL_QUOTAS,
   completedSetupSteps: [],
 };
@@ -78,6 +83,36 @@ export default function App() {
       if (raw) {
         const parsed = JSON.parse(raw) as Partial<PersistedState>;
         const validModel = MODELS.some((m) => m.id === parsed.primaryModel);
+        const migratedColabTunnels: TunnelNode[] =
+          Array.isArray(parsed.colabTunnels) && parsed.colabTunnels.length > 0
+            ? parsed.colabTunnels
+            : parsed.colabTunnelHost?.trim()
+            ? [
+                {
+                  id: 'colab-1',
+                  providerId: 'colab',
+                  label: 'Colab Account 1',
+                  url: parsed.colabTunnelHost.trim(),
+                  enabled: true,
+                  priority: 0,
+                },
+              ]
+            : [];
+        const migratedKaggleTunnels: TunnelNode[] =
+          Array.isArray(parsed.kaggleTunnels) && parsed.kaggleTunnels.length > 0
+            ? parsed.kaggleTunnels
+            : parsed.kaggleTunnelHost?.trim()
+            ? [
+                {
+                  id: 'kaggle-1',
+                  providerId: 'kaggle',
+                  label: 'Kaggle Account 1',
+                  url: parsed.kaggleTunnelHost.trim(),
+                  enabled: true,
+                  priority: 0,
+                },
+              ]
+            : [];
         return {
           ...DEFAULT_STATE,
           ...parsed,
@@ -87,6 +122,12 @@ export default function App() {
           primaryModel: validModel && parsed.primaryModel
             ? parsed.primaryModel
             : DEFAULT_STATE.primaryModel,
+          colabTunnels: migratedColabTunnels,
+          kaggleTunnels: migratedKaggleTunnels,
+          colabTunnelHost:
+            migratedColabTunnels.find((n) => n.enabled)?.url || parsed.colabTunnelHost || '',
+          kaggleTunnelHost:
+            migratedKaggleTunnels.find((n) => n.enabled)?.url || parsed.kaggleTunnelHost || '',
           quotas: Array.isArray(parsed.quotas) && parsed.quotas.length > 0
             ? parsed.quotas
             : INITIAL_QUOTAS,
@@ -110,6 +151,7 @@ export default function App() {
   const [healNotice, setHealNotice] = useState<string | null>(null);
 
   const [probeResults, setProbeResults] = useState<Record<string, ProbeEntry>>({});
+  const [nodeProbeResults, setNodeProbeResults] = useState<Record<string, NodeProbeEntry>>({});
   const [probing, setProbing] = useState(false);
   const [lastProbedAt, setLastProbedAt] = useState<string | null>(null);
   const [probeError, setProbeError] = useState<string | null>(null);
@@ -122,22 +164,29 @@ export default function App() {
     }
   }, [state]);
 
-  async function syncRoutingToServer(next: PersistedState) {
+  async function syncRoutingToServer(next: PersistedState, forcePools = false) {
     try {
+      const payload: Record<string, unknown> = {
+        primaryProvider: next.primaryProvider,
+        primaryModel: next.primaryModel,
+        fallbackOrder: next.fallbackOrder,
+        fluidCompute: next.fluidCompute,
+        autoFailoverPercent: next.autoFailoverPercent,
+        autoHealModel: next.autoHealModel,
+        autoSyncMinutes: next.autoSyncMinutes,
+      };
+      if (forcePools || next.colabTunnels.length > 0) {
+        payload.colabTunnels = next.colabTunnels;
+        payload.colabTunnelHost = next.colabTunnelHost;
+      }
+      if (forcePools || next.kaggleTunnels.length > 0) {
+        payload.kaggleTunnels = next.kaggleTunnels;
+        payload.kaggleTunnelHost = next.kaggleTunnelHost;
+      }
       await fetch('/api/routing', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          primaryProvider: next.primaryProvider,
-          primaryModel: next.primaryModel,
-          fallbackOrder: next.fallbackOrder,
-          fluidCompute: next.fluidCompute,
-          autoFailoverPercent: next.autoFailoverPercent,
-          autoHealModel: next.autoHealModel,
-          autoSyncMinutes: next.autoSyncMinutes,
-          colabTunnelHost: next.colabTunnelHost,
-          kaggleTunnelHost: next.kaggleTunnelHost,
-        }),
+        body: JSON.stringify(payload),
       });
     } catch {
       // Non-fatal if offline
@@ -147,18 +196,24 @@ export default function App() {
   async function syncAllModels(
     colabUrl = state.colabTunnelHost,
     kaggleUrl = state.kaggleTunnelHost,
-    autoHeal = state.autoHealModel
+    autoHeal = state.autoHealModel,
+    colabNodes = state.colabTunnels,
+    kaggleNodes = state.kaggleTunnels
   ) {
     setSyncing(true);
     try {
+      const body: Record<string, unknown> = {
+        colabTunnelUrl: colabUrl,
+        kaggleTunnelUrl: kaggleUrl,
+        autoHeal,
+      };
+      if (colabNodes.length > 0) body.colabTunnels = colabNodes;
+      if (kaggleNodes.length > 0) body.kaggleTunnels = kaggleNodes;
+
       const res = await fetch('/api/models/sync', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          colabTunnelUrl: colabUrl,
-          kaggleTunnelUrl: kaggleUrl,
-          autoHeal,
-        }),
+        body: JSON.stringify(body),
       });
       if (!res.ok) return;
       const data = (await res.json()) as {
@@ -166,7 +221,12 @@ export default function App() {
         models: ModelSpec[];
         providers: Partial<Record<InferenceProviderId, ProviderSyncInfo>>;
         healed: { previousModel: string; nextProvider: InferenceProviderId; nextModel: string } | null;
-        routing: { colabTunnelHost?: string; kaggleTunnelHost?: string };
+        routing: {
+          colabTunnelHost?: string;
+          kaggleTunnelHost?: string;
+          colabTunnels?: TunnelNode[];
+          kaggleTunnels?: TunnelNode[];
+        };
       };
       if (Array.isArray(data.models) && data.models.length > 0) {
         setLiveModels(data.models);
@@ -187,13 +247,25 @@ export default function App() {
         }));
       }
 
-      // Sync back any tunnel URL auto-registered from Colab/Kaggle via /api/tunnel/register
+      // Sync back any tunnel accounts auto-registered from Colab/Kaggle via /api/tunnel/register or server env
       if (data.routing) {
-        setState((prev) => ({
-          ...prev,
-          colabTunnelHost: data.routing.colabTunnelHost || prev.colabTunnelHost,
-          kaggleTunnelHost: data.routing.kaggleTunnelHost || prev.kaggleTunnelHost,
-        }));
+        setState((prev) => {
+          const nextColabTunnels =
+            Array.isArray(data.routing.colabTunnels) && data.routing.colabTunnels.length > 0
+              ? data.routing.colabTunnels
+              : prev.colabTunnels;
+          const nextKaggleTunnels =
+            Array.isArray(data.routing.kaggleTunnels) && data.routing.kaggleTunnels.length > 0
+              ? data.routing.kaggleTunnels
+              : prev.kaggleTunnels;
+          return {
+            ...prev,
+            colabTunnels: nextColabTunnels,
+            kaggleTunnels: nextKaggleTunnels,
+            colabTunnelHost: data.routing.colabTunnelHost || prev.colabTunnelHost,
+            kaggleTunnelHost: data.routing.kaggleTunnelHost || prev.kaggleTunnelHost,
+          };
+        });
       }
     } catch {
       // Keep existing catalog if offline
@@ -204,18 +276,24 @@ export default function App() {
 
   async function runLiveProbe(
     colabUrl = state.colabTunnelHost,
-    kaggleUrl = state.kaggleTunnelHost
+    kaggleUrl = state.kaggleTunnelHost,
+    colabNodes = state.colabTunnels,
+    kaggleNodes = state.kaggleTunnels
   ) {
     setProbing(true);
     setProbeError(null);
     try {
+      const body: Record<string, unknown> = {
+        colabTunnelUrl: colabUrl,
+        kaggleTunnelUrl: kaggleUrl,
+      };
+      if (colabNodes.length > 0) body.colabTunnels = colabNodes;
+      if (kaggleNodes.length > 0) body.kaggleTunnels = kaggleNodes;
+
       const res = await fetch('/api/probe', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          colabTunnelUrl: colabUrl,
-          kaggleTunnelUrl: kaggleUrl,
-        }),
+        body: JSON.stringify(body),
       });
       if (!res.ok) {
         throw new Error(`Probe endpoint returned HTTP ${res.status}`);
@@ -223,8 +301,12 @@ export default function App() {
       const data = (await res.json()) as {
         probedAt: string;
         results: Record<string, ProbeEntry>;
+        nodeResults?: Record<string, NodeProbeEntry>;
       };
       setProbeResults(data.results);
+      if (data.nodeResults) {
+        setNodeProbeResults(data.nodeResults);
+      }
       setLastProbedAt(data.probedAt);
     } catch (err) {
       setProbeError(err instanceof Error ? err.message : 'Unable to run probe.');
@@ -235,7 +317,13 @@ export default function App() {
 
   useEffect(() => {
     void syncRoutingToServer(state).then(() => {
-      void syncAllModels(state.colabTunnelHost, state.kaggleTunnelHost, state.autoHealModel);
+      void syncAllModels(
+        state.colabTunnelHost,
+        state.kaggleTunnelHost,
+        state.autoHealModel,
+        state.colabTunnels,
+        state.kaggleTunnels
+      );
       void runLiveProbe();
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -245,11 +333,24 @@ export default function App() {
     if (!state.autoSyncMinutes || state.autoSyncMinutes <= 0) return;
     const ms = state.autoSyncMinutes * 60 * 1000;
     const id = window.setInterval(() => {
-      void syncAllModels(state.colabTunnelHost, state.kaggleTunnelHost, state.autoHealModel);
+      void syncAllModels(
+        state.colabTunnelHost,
+        state.kaggleTunnelHost,
+        state.autoHealModel,
+        state.colabTunnels,
+        state.kaggleTunnels
+      );
     }, ms);
     return () => window.clearInterval(id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [state.autoSyncMinutes, state.autoHealModel, state.colabTunnelHost, state.kaggleTunnelHost]);
+  }, [
+    state.autoSyncMinutes,
+    state.autoHealModel,
+    state.colabTunnelHost,
+    state.kaggleTunnelHost,
+    state.colabTunnels,
+    state.kaggleTunnels,
+  ]);
 
   function handleSelectModel(providerId: InferenceProviderId, modelId: string) {
     setState((prev) => {
@@ -289,15 +390,21 @@ export default function App() {
     });
   }
 
-  function handleUpdateTunnelHosts(colab: string, kaggle: string) {
+  function handleUpdateTunnelPools(colabNodes: TunnelNode[], kaggleNodes: TunnelNode[]) {
+    const firstColab = colabNodes.find((n) => n.enabled && n.url.trim())?.url.trim() || '';
+    const firstKaggle = kaggleNodes.find((n) => n.enabled && n.url.trim())?.url.trim() || '';
     setState((prev) => {
-      const next = {
+      const next: PersistedState = {
         ...prev,
-        colabTunnelHost: colab.trim(),
-        kaggleTunnelHost: kaggle.trim(),
+        colabTunnels: colabNodes,
+        kaggleTunnels: kaggleNodes,
+        colabTunnelHost: firstColab,
+        kaggleTunnelHost: firstKaggle,
       };
-      void syncRoutingToServer(next);
-      void runLiveProbe(next.colabTunnelHost, next.kaggleTunnelHost);
+      void syncRoutingToServer(next, true).then(() => {
+        void runLiveProbe(firstColab, firstKaggle, colabNodes, kaggleNodes);
+        void syncAllModels(firstColab, firstKaggle, next.autoHealModel, colabNodes, kaggleNodes);
+      });
       return next;
     });
   }
@@ -593,15 +700,13 @@ export default function App() {
             <UsageMonitor
               quotas={state.quotas}
               probeResults={probeResults}
+              nodeProbeResults={nodeProbeResults}
               probing={probing}
               lastProbedAt={lastProbedAt}
               autoFailoverPercent={state.autoFailoverPercent}
-              colabTunnelHost={state.colabTunnelHost}
-              kaggleTunnelHost={state.kaggleTunnelHost}
-              onUpdateTunnelHosts={(c, k) => {
-                handleUpdateTunnelHosts(c, k);
-                void syncAllModels(c, k, state.autoHealModel);
-              }}
+              colabTunnels={state.colabTunnels}
+              kaggleTunnels={state.kaggleTunnels}
+              onUpdateTunnelPools={handleUpdateTunnelPools}
               onAdjustQuota={handleAdjustQuota}
               onResetQuota={handleResetQuota}
               onChangeFailoverPercent={(pct) =>
@@ -609,7 +714,13 @@ export default function App() {
               }
               onRunProbe={() => {
                 void runLiveProbe();
-                void syncAllModels(state.colabTunnelHost, state.kaggleTunnelHost, state.autoHealModel);
+                void syncAllModels(
+                  state.colabTunnelHost,
+                  state.kaggleTunnelHost,
+                  state.autoHealModel,
+                  state.colabTunnels,
+                  state.kaggleTunnels
+                );
               }}
             />
           )}
@@ -624,8 +735,25 @@ export default function App() {
               fluidCompute={state.fluidCompute}
               colabTunnelHost={state.colabTunnelHost}
               kaggleTunnelHost={state.kaggleTunnelHost}
+              colabTunnels={state.colabTunnels}
+              kaggleTunnels={state.kaggleTunnels}
+              onSyncProviderModels={() =>
+                syncAllModels(
+                  state.colabTunnelHost,
+                  state.kaggleTunnelHost,
+                  state.autoHealModel,
+                  state.colabTunnels,
+                  state.kaggleTunnels
+                )
+              }
               onAfterRouteTest={() =>
-                void syncAllModels(state.colabTunnelHost, state.kaggleTunnelHost, state.autoHealModel)
+                void syncAllModels(
+                  state.colabTunnelHost,
+                  state.kaggleTunnelHost,
+                  state.autoHealModel,
+                  state.colabTunnels,
+                  state.kaggleTunnels
+                )
               }
             />
           )}

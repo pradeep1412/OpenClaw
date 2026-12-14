@@ -120,14 +120,15 @@ export function SetupGuide({
       summary:
         'Already running Ollama + ngrok on port 11434 in Colab? Paste your ngrok-free.app URL directly into Usage & Probes (we automatically append /v1 and send ngrok-skip-browser-warning) or run the snippet below to auto-register on notebook boot.',
       instructions: [
-        'In your Colab notebook running Ollama on port 11434 + ngrok (--host-header="localhost:11434"), copy the https://....ngrok-free.app URL from ngrok.log.',
-        'Paste that URL into Usage & Probes -> Google Colab Tunnel Endpoint and click Save URL (no need to manually add /v1).',
-        'Or run the auto-register snippet below at the bottom of your Colab notebook to push ngrok.log -> Vercel /api/tunnel/register automatically (or use the full Cloudflare script in Config & Deploy).',
+        'In Colab, run ONLY ONE ngrok tunnel for port 11434 with --host-header="localhost:11434" (free ngrok accounts allow 1 active tunnel; running a 2nd UI tunnel on port 8008 disconnects Ollama).',
+        'Copy the Ollama Tunnel URL from ngrok.log (https://....ngrok-free.app — do NOT use the 8008 UI tunnel URL or google.colab.kernel.proxyPort URL).',
+        'Paste that URL into Usage & Probes -> Google Colab Accounts and click Save & Probe Tunnels, or run the auto-register cell below.',
       ],
-      codeTitle: 'Colab Cell: Auto-Register Your ngrok.log URL with Vercel',
+      codeTitle: 'Colab Cell: Auto-Register Your ngrok.log URL with Vercel (Multi-Account)',
       codeSnippet: `import json, re, urllib.request
 
 VERCEL_URL = "https://openclaw-kappa-ashen.vercel.app"  # your Vercel URL
+ACCOUNT_LABEL = "Colab Account 1"  # change to "Colab Account 2" on 2nd Google account
 GATEWAY_SECRET = ""  # optional: match OPENCLAW_GATEWAY_SECRET if set
 
 log_text = open("ngrok.log").read()
@@ -136,7 +137,12 @@ if match:
     ngrok_url = match.group(1).strip()
     req = urllib.request.Request(
         f"{VERCEL_URL.rstrip('/')}/api/tunnel/register",
-        data=json.dumps({"provider": "colab", "tunnelUrl": ngrok_url, "activate": False}).encode(),
+        data=json.dumps({
+            "provider": "colab",
+            "accountLabel": ACCOUNT_LABEL,
+            "tunnelUrl": ngrok_url,
+            "activate": False,
+        }).encode(),
         headers={
             "Content-Type": "application/json",
             **({"Authorization": f"Bearer {GATEWAY_SECRET}"} if GATEWAY_SECRET else {}),

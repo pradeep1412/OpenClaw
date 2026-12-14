@@ -1,4 +1,4 @@
-import { MODELS, type InferenceProviderId, type ModelSpec } from '../data/platforms';
+import { MODELS, type InferenceProviderId, type ModelSpec, type TunnelNode } from '../data/platforms';
 
 export interface GeneratorConfigInput {
   primaryProvider: InferenceProviderId;
@@ -8,6 +8,8 @@ export interface GeneratorConfigInput {
   autoFailoverPercent: number;
   colabTunnelHost: string;
   kaggleTunnelHost: string;
+  colabTunnels?: TunnelNode[];
+  kaggleTunnels?: TunnelNode[];
 }
 
 export function generateOpenClawJson(
@@ -64,7 +66,11 @@ export function generateOpenClawJson(
             .map((m) => ({ id: m.id, name: m.label })),
         },
         colab: {
-          baseUrl: cfg.colabTunnelHost || '${COLAB_TUNNEL_URL}',
+          baseUrl: cfg.colabTunnels?.find((n) => n.enabled)?.url || cfg.colabTunnelHost || '${COLAB_TUNNEL_URL}',
+          poolNodes: (cfg.colabTunnels || []).filter((n) => n.enabled).map((n) => ({
+            label: n.label,
+            baseUrl: n.url,
+          })),
           apiKeyEnv: 'TUNNEL_BEARER_TOKEN',
           api: 'openai-completions',
           models: catalog
@@ -72,7 +78,11 @@ export function generateOpenClawJson(
             .map((m) => ({ id: m.id, name: m.label })),
         },
         kaggle: {
-          baseUrl: cfg.kaggleTunnelHost || '${KAGGLE_TUNNEL_URL}',
+          baseUrl: cfg.kaggleTunnels?.find((n) => n.enabled)?.url || cfg.kaggleTunnelHost || '${KAGGLE_TUNNEL_URL}',
+          poolNodes: (cfg.kaggleTunnels || []).filter((n) => n.enabled).map((n) => ({
+            label: n.label,
+            baseUrl: n.url,
+          })),
           apiKeyEnv: 'TUNNEL_BEARER_TOKEN',
           api: 'openai-completions',
           models: catalog
@@ -141,6 +151,7 @@ import time
 import urllib.request
 
 PROVIDER = os.environ.get("CLAWMESH_PROVIDER", "colab")  # "colab" or "kaggle"
+ACCOUNT_LABEL = os.environ.get("CLAWMESH_ACCOUNT_LABEL", "")  # e.g. "Colab Account 1"
 MODEL_ID = os.environ.get("OPENCLAW_LOCAL_MODEL", "qwen2.5:14b-instruct-q4_K_M")
 CLAWMESH_URL = os.environ.get("CLAWMESH_VERCEL_URL", "").rstrip("/")
 GATEWAY_SECRET = os.environ.get("OPENCLAW_GATEWAY_SECRET", "")
@@ -184,6 +195,7 @@ for line in proc.stdout:
                 data=json.dumps({
                     "provider": PROVIDER,
                     "tunnelUrl": tunnel_v1,
+                    **({"accountLabel": ACCOUNT_LABEL} if ACCOUNT_LABEL else {}),
                     "activate": False,
                 }).encode("utf-8"),
                 headers={
@@ -248,9 +260,9 @@ NVIDIA_API_KEY=nvapi-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 # Secondary Fallback: GitHub Models & Actions (PAT with models:read)
 GITHUB_TOKEN=github_pat_xxxxxxxxxxxxxxxxxxxxxxxx
 
-# On-Demand GPU Tunnels: Google Colab & Kaggle (append /v1)
-COLAB_TUNNEL_URL=https://your-colab-tunnel.trycloudflare.com/v1
-KAGGLE_TUNNEL_URL=https://your-kaggle-tunnel.trycloudflare.com/v1
+# On-Demand GPU Tunnels: Multiple Google Colab & Kaggle accounts (comma-separated, /v1 optional)
+COLAB_TUNNEL_URLS=https://colab-acct1.ngrok-free.app,https://colab-acct2.ngrok-free.app
+KAGGLE_TUNNEL_URLS=https://kaggle-acct1.trycloudflare.com/v1,https://kaggle-acct2.trycloudflare.com/v1
 TUNNEL_BEARER_TOKEN=shared-tunnel-secret
 `;
 }
