@@ -1,0 +1,41 @@
+name: OpenClaw Auto-Sync & Watchdog
+
+on:
+  schedule:
+    # Runs every 30 minutes (~1,440 runs/mo, well under GitHub Free's 2,000 Actions mins/mo)
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+
+jobs:
+  sync-models-and-heal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Sync NVIDIA NIM, GitHub, Colab & Kaggle Model Catalogs
+        env:
+          VERCEL_OPENCLAW_URL: ${{ vars.VERCEL_OPENCLAW_URL }}
+          OPENCLAW_GATEWAY_SECRET: ${{ secrets.OPENCLAW_GATEWAY_SECRET }}
+        run: |
+          if [ -z "$VERCEL_OPENCLAW_URL" ]; then
+            echo "VERCEL_OPENCLAW_URL repository variable is not set yet. Add it under Settings -> Secrets and variables -> Actions -> Variables."
+            exit 0
+          fi
+
+          BASE_URL="${VERCEL_OPENCLAW_URL%/}"
+          AUTH_HEADER=""
+          if [ -n "$OPENCLAW_GATEWAY_SECRET" ]; then
+            AUTH_HEADER="Authorization: Bearer $OPENCLAW_GATEWAY_SECRET"
+          fi
+
+          if [ -n "$AUTH_HEADER" ]; then
+            curl -fsS -X POST "$BASE_URL/api/models/sync?autoHeal=true" \
+              -H "Content-Type: application/json" \
+              -H "$AUTH_HEADER" \
+              -o sync_result.json
+          else
+            curl -fsS -X POST "$BASE_URL/api/models/sync?autoHeal=true" \
+              -H "Content-Type: application/json" \
+              -o sync_result.json
+          fi
+
+          cat sync_result.json

@@ -203,7 +203,7 @@ export function generateGitHubWatchdogYaml(): string {
 
 on:
   schedule:
-    # Runs every 30 minutes (~1,440 runs/mo, well under 2,000 free Actions mins)
+    # Runs every 30 minutes (~1,440 runs/mo, well under GitHub Free's 2,000 Actions mins/mo)
     - cron: "*/30 * * * *"
   workflow_dispatch:
 
@@ -213,11 +213,27 @@ jobs:
     timeout-minutes: 2
     steps:
       - name: Sync NVIDIA NIM, GitHub, Colab & Kaggle Model Catalogs
+        env:
+          VERCEL_OPENCLAW_URL: \${{ vars.VERCEL_OPENCLAW_URL }}
+          OPENCLAW_GATEWAY_SECRET: \${{ secrets.OPENCLAW_GATEWAY_SECRET }}
         run: |
-          curl -fsS -X POST "\${{ vars.VERCEL_OPENCLAW_URL }}/api/models/sync?autoHeal=true" \\
-            -H "Content-Type: application/json" \\
-            -H "Authorization: Bearer \${{ secrets.OPENCLAW_GATEWAY_SECRET }}" \\
-            -o sync_result.json
+          if [ -z "\$VERCEL_OPENCLAW_URL" ]; then
+            echo "VERCEL_OPENCLAW_URL repository variable is not set yet. Add it under Settings -> Secrets and variables -> Actions -> Variables."
+            exit 0
+          fi
+
+          BASE_URL="\${VERCEL_OPENCLAW_URL%/}"
+          if [ -n "\$OPENCLAW_GATEWAY_SECRET" ]; then
+            curl -fsS -X POST "\$BASE_URL/api/models/sync?autoHeal=true" \\
+              -H "Content-Type: application/json" \\
+              -H "Authorization: Bearer \$OPENCLAW_GATEWAY_SECRET" \\
+              -o sync_result.json
+          else
+            curl -fsS -X POST "\$BASE_URL/api/models/sync?autoHeal=true" \\
+              -H "Content-Type: application/json" \\
+              -o sync_result.json
+          fi
+
           cat sync_result.json
 `;
 }
