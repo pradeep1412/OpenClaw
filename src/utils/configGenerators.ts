@@ -1,0 +1,230 @@
+import { MODELS, type InferenceProviderId, type ModelSpec } from '../data/platforms';
+
+export interface GeneratorConfigInput {
+  primaryProvider: InferenceProviderId;
+  primaryModel: string;
+  fallbackOrder: InferenceProviderId[];
+  fluidCompute: boolean;
+  autoFailoverPercent: number;
+  colabTunnelHost: string;
+  kaggleTunnelHost: string;
+}
+
+export function generateOpenClawJson(
+  cfg: GeneratorConfigInput,
+  liveModels: ModelSpec[] = MODELS
+): string {
+  const catalog = liveModels.length > 0 ? liveModels : MODELS;
+  const ordered = [
+    cfg.primaryProvider,
+    ...cfg.fallbackOrder.filter((p) => p !== cfg.primaryProvider),
+  ];
+
+  const defaultModelFor = (provider: InferenceProviderId) => {
+    if (provider === cfg.primaryProvider) return cfg.primaryModel;
+    return catalog.find((m) => m.providerId === provider)?.id || '';
+  };
+
+  const doc = {
+    gateway: {
+      mode: 'vercel-hobby',
+      stream: true,
+      requestTimeoutMs: cfg.fluidCompute ? 55000 : 9000,
+      authTokenEnv: 'OPENCLAW_GATEWAY_SECRET',
+      autoSyncCatalog: true,
+    },
+    agents: {
+      defaults: {
+        model: {
+          primary: `${cfg.primaryProvider}/${cfg.primaryModel}`,
+          fallbacks: ordered.slice(1).map((p) => `${p}/${defaultModelFor(p)}`),
+        },
+        autoFailoverQuotaPercent: cfg.autoFailoverPercent,
+      },
+    },
+    models: {
+      providers: {
+        nvidia: {
+          baseUrl: 'https://integrate.api.nvidia.com/v1',
+          apiKeyEnv: 'NVIDIA_API_KEY',
+          api: 'openai-completions',
+          rateLimitRpm: 40,
+          dynamicDiscoveryUrl: 'https://integrate.api.nvidia.com/v1/models',
+          models: catalog
+            .filter((m) => m.providerId === 'nvidia')
+            .map((m) => ({ id: m.id, name: m.label })),
+        },
+        github: {
+          baseUrl: 'https://models.inference.ai.azure.com',
+          apiKeyEnv: 'GITHUB_TOKEN',
+          api: 'openai-completions',
+          rateLimitRpm: 15,
+          models: catalog
+            .filter((m) => m.providerId === 'github')
+            .map((m) => ({ id: m.id, name: m.label })),
+        },
+        colab: {
+          baseUrl: cfg.colabTunnelHost || '${COLAB_TUNNEL_URL}',
+          apiKeyEnv: 'TUNNEL_BEARER_TOKEN',
+          api: 'openai-completions',
+          models: catalog
+            .filter((m) => m.providerId === 'colab')
+            .map((m) => ({ id: m.id, name: m.label })),
+        },
+        kaggle: {
+          baseUrl: cfg.kaggleTunnelHost || '${KAGGLE_TUNNEL_URL}',
+          apiKeyEnv: 'TUNNEL_BEARER_TOKEN',
+          api: 'openai-completions',
+          models: catalog
+            .filter((m) => m.providerId === 'kaggle')
+            .map((m) => ({ id: m.id, name: m.label })),
+        },
+      },
+    },
+  };
+
+  return JSON.stringify(doc, null, 2);
+}
+
+export function generateVercelJson(cfg: GeneratorConfigInput): string {
+  const maxDuration = cfg.fluidCompute ? 60 : 10;
+  const doc = {
+    $schema: 'https://openapi.vercel.sh/vercel.json',
+    framework: 'vite',
+    functions: {
+      'api/openclaw/**/*.ts': {
+        maxDuration,
+        memory: 1024,
+      },
+    },
+    rewrites: [
+      {
+        source: '/v1/(.*)',
+        destination: '/api/openclaw/$1',
+      },
+    ],
+    headers: [
+      {
+        source: '/api/openclaw/(.*)',
+        headers: [
+          { key: 'Cache-Control', value: 'no-store' },
+          { key: 'X-Accel-Buffering', value: 'no' },
+        ],
+      },
+    ],
+  };
+
+  return JSON.stringify(doc, null, 2);
+}
+
+export function generateTunnelScript(): string {
+  return `#!/usr/bin/env python3
+"""
+Run inside Google Colab (T4 15GB) or Kaggle (2x T4 32GB).
+Starts Ollama + Cloudflare Tunnel and auto-registers the new URL with your Vercel OpenClaw router.
+"""
+import json
+import os
+import re
+import subprocess
+import time
+import urllib.request
+
+PROVIDER = os.environ.get("CLAWMESH_PROVIDER", "colab")  # "colab" or "kaggle"
+MODEL_ID = os.environ.get("OPENCLAW_LOCAL_MODEL", "qwen2.5:14b-instruct-q4_K_M")
+CLAWMESH_URL = os.environ.get("CLAWMESH_VERCEL_URL", "").rstrip("/")
+GATEWAY_SECRET = os.environ.get("OPENCLAW_GATEWAY_SECRET", "")
+
+# 1. Install Ollama & cloudflared (skip if cached)
+subprocess.run("curl -fsSL https://ollama.com/install.sh | sh", shell=True, check=True)
+subprocess.run(
+    "wget -q https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -O /usr/local/bin/cloudflared && chmod +x /usr/local/bin/cloudflared",
+    shell=True,
+    check=True,
+)
+
+# 2. Launch Ollama server bound to localhost:11434
+env = os.environ.copy()
+env["OLLAMA_HOST"] = "127.0.0.1:11434"
+env["OLLAMA_ORIGINS"] = "*"
+subprocess.Popen(["ollama", "serve"], env=env)
+time.sleep(4)
+
+# 3. Pull model (fast if pre-mounted from Kaggle Dataset)
+subprocess.run(["ollama", "pull", MODEL_ID], check=True)
+
+# 4. Start Cloudflare Quick Tunnel and auto-register URL with Vercel ClawMesh
+proc = subprocess.Popen(
+    ["cloudflared", "tunnel", "--url", "http://127.0.0.1:11434"],
+    stdout=subprocess.PIPE,
+    stderr=subprocess.STDOUT,
+    text=True,
+)
+
+registered = False
+for line in proc.stdout:
+    print(line, end="")
+    match = re.search(r"(https://[a-z0-9-]+\\.trycloudflare\\.com)", line)
+    if match and not registered:
+        tunnel_v1 = match.group(1) + "/v1"
+        print(f"\\n[ClawMesh] Live OpenAI Endpoint: {tunnel_v1}")
+        if CLAWMESH_URL:
+            req = urllib.request.Request(
+                f"{CLAWMESH_URL}/api/tunnel/register",
+                data=json.dumps({
+                    "provider": PROVIDER,
+                    "tunnelUrl": tunnel_v1,
+                    "activate": False,
+                }).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    **({"Authorization": f"Bearer {GATEWAY_SECRET}"} if GATEWAY_SECRET else {}),
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                print(f"[ClawMesh] Auto-registered with Vercel: {resp.read().decode()}")
+        registered = True
+`;
+}
+
+export function generateGitHubWatchdogYaml(): string {
+  return `name: OpenClaw Auto-Sync & Watchdog
+
+on:
+  schedule:
+    # Runs every 30 minutes (~1,440 runs/mo, well under 2,000 free Actions mins)
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+
+jobs:
+  sync-models-and-heal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Sync NVIDIA NIM, GitHub, Colab & Kaggle Model Catalogs
+        run: |
+          curl -fsS -X POST "\${{ vars.VERCEL_OPENCLAW_URL }}/api/models/sync?autoHeal=true" \\
+            -H "Content-Type: application/json" \\
+            -H "Authorization: Bearer \${{ secrets.OPENCLAW_GATEWAY_SECRET }}" \\
+            -o sync_result.json
+          cat sync_result.json
+`;
+}
+
+export function generateEnvFile(): string {
+  return `# Paste these keys into Vercel Dashboard -> Project -> Settings -> Environment Variables
+OPENCLAW_GATEWAY_SECRET=replace-with-32-char-random-secret
+
+# Primary: NVIDIA NIM Free Tier (build.nvidia.com)
+NVIDIA_API_KEY=nvapi-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+
+# Secondary Fallback: GitHub Models & Actions (PAT with models:read)
+GITHUB_TOKEN=github_pat_xxxxxxxxxxxxxxxxxxxxxxxx
+
+# On-Demand GPU Tunnels: Google Colab & Kaggle (append /v1)
+COLAB_TUNNEL_URL=https://your-colab-tunnel.trycloudflare.com/v1
+KAGGLE_TUNNEL_URL=https://your-kaggle-tunnel.trycloudflare.com/v1
+TUNNEL_BEARER_TOKEN=shared-tunnel-secret
+`;
+}

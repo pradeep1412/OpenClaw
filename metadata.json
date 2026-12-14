@@ -1,0 +1,6 @@
+{
+  "name": "ClawMesh — OpenClaw Free-Tier Control Plane",
+  "description": "Manage free-tier limits across Vercel, NVIDIA NIM, GitHub Models & Actions, Google Colab, and Kaggle, and switch OpenClaw LLM models effortlessly.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
