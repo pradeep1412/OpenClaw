@@ -541,13 +541,17 @@ export function FreeLlmHub({ onNavigateTab }: FreeLlmHubProps) {
     }
   }
 
-  const exampleToken = revealedToken?.value || tokensData.tokens[0]?.maskedToken || 'freellmapi-YOUR_TOKEN';
+  const hasRevealedToken = Boolean(revealedToken?.value);
+  const exampleToken = revealedToken?.value || 'YOUR_TOKEN_HERE';
 
   const snippets: Record<SnippetTab, { title: string; subtitle: string; code: string }> = {
     'claude-code': {
       title: 'Claude Code (Anthropic /v1/messages)',
-      subtitle: 'Routes Claude Code native Anthropic wire traffic with your unified FreeLLM API token.',
-      code: `export ANTHROPIC_BASE_URL="${origin}"
+      subtitle: hasRevealedToken
+        ? 'Uses your newly issued unmasked token. Unsets ANTHROPIC_API_KEY so Claude Code sends this token instead of a stale Anthropic key.'
+        : 'Generate a token in API Tokens tab to auto-fill it here (never paste the masked ... preview).',
+      code: `unset ANTHROPIC_API_KEY
+export ANTHROPIC_BASE_URL="${origin}"
 export ANTHROPIC_AUTH_TOKEN="${exampleToken}"
 export ANTHROPIC_MODEL="auto:smart"
 claude`,

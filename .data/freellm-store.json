@@ -1,0 +1,32 @@
+{
+  "authMode": "optional",
+  "strategy": "balanced",
+  "tokens": [],
+  "revokedTokenIds": [
+    "tok-mxvgyo3t-18ee7b"
+  ],
+  "chains": [
+    {
+      "id": "coding-fast",
+      "name": "coding-fast",
+      "description": "Low-latency coding cascade favoring fast Nemotron Lightning, Mistral Large 4, and Qwen Coder.",
+      "models": [
+        "nvidia/nemotron-3.5-lightning-30b-a3b",
+        "mistralai/mistral-large-4-1t-a52b",
+        "qwen2.5-coder:32b-instruct-q4_K_M"
+      ],
+      "createdAt": "2026-12-20T06:32:43.155Z"
+    },
+    {
+      "id": "reasoning-pro",
+      "name": "reasoning-pro",
+      "description": "Deep reasoning chain cascading through DeepSeek R1 pools and Nemotron 120B.",
+      "models": [
+        "deepseek/deepseek-r1:free",
+        "DeepSeek-R1",
+        "nvidia/nemotron-3.5-super-vl-120b-a12b"
+      ],
+      "createdAt": "2026-12-20T06:32:43.155Z"
+    }
+  ]
+}

@@ -1,5 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
 
 export interface TunnelNode {
   id: string;
@@ -360,6 +362,119 @@ const customFallbackChains: CustomFallbackChain[] = [
   },
 ];
 
+const FREELM_STORE_CANDIDATES = [
+  path.join(process.cwd(), '.data', 'freellm-store.json'),
+  path.join('/tmp', 'freellm-store.json'),
+];
+
+const SERVER_EPHEMERAL_HMAC_SECRET = randomBytes(32).toString('hex');
+function getTokenSigningSecret(): string {
+  return (
+    process.env.FREELLM_API_TOKEN ||
+    process.env.OPENCLAW_GATEWAY_SECRET ||
+    SERVER_EPHEMERAL_HMAC_SECRET
+  );
+}
+
+function signTokenId(id: string): string {
+  return createHmac('sha256', getTokenSigningSecret()).update(`freellm-v1:${id}`).digest('base64url').slice(0, 32);
+}
+
+function verifyStatelessSignedToken(raw: string): { valid: boolean; tokenId: string } {
+  // Format: freellmapi-s1.<id>.<sig>
+  const match = /^freellmapi-s1\.([a-zA-Z0-9_-]+)\.([a-zA-Z0-9_-]+)$/.exec(raw);
+  if (!match) return { valid: false, tokenId: '' };
+  const [, tokenId, sig] = match;
+  const expected = signTokenId(tokenId);
+  if (safeHashEqual(sig, expected)) {
+    return { valid: true, tokenId };
+  }
+  return { valid: false, tokenId };
+}
+
+const revokedTokenIds = new Set<string>();
+
+function resolveWritableStorePath(): string {
+  for (const candidate of FREELM_STORE_CANDIDATES) {
+    try {
+      const dir = path.dirname(candidate);
+      if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+      return candidate;
+    } catch {
+      continue;
+    }
+  }
+  return FREELM_STORE_CANDIDATES[1];
+}
+
+function saveFreeLlmStore() {
+  try {
+    const file = resolveWritableStorePath();
+    writeFileSync(
+      file,
+      JSON.stringify(
+        {
+          authMode: gatewayAuthMode,
+          strategy: activeFreeLlmStrategy,
+          tokens: gatewayTokens.map(({ recentTimestamps: _rt, ...rest }) => rest),
+          revokedTokenIds: Array.from(revokedTokenIds),
+          chains: customFallbackChains,
+        },
+        null,
+        2
+      ),
+      'utf8'
+    );
+  } catch {
+    // Non-fatal in locked-down runtimes; HMAC tokens still validate statelessly
+  }
+}
+
+function loadFreeLlmStore() {
+  for (const candidate of FREELM_STORE_CANDIDATES) {
+    try {
+      if (!existsSync(candidate)) continue;
+      const parsed = JSON.parse(readFileSync(candidate, 'utf8')) as {
+        authMode?: 'optional' | 'required';
+        strategy?: FreeLlmStrategy;
+        tokens?: Array<Omit<GatewayTokenRecord, 'recentTimestamps'>>;
+        revokedTokenIds?: string[];
+        chains?: CustomFallbackChain[];
+      };
+      if (parsed.authMode === 'optional' || parsed.authMode === 'required') {
+        gatewayAuthMode = parsed.authMode;
+      }
+      if (
+        parsed.strategy === 'manual' ||
+        parsed.strategy === 'balanced' ||
+        parsed.strategy === 'fastest' ||
+        parsed.strategy === 'smartest' ||
+        parsed.strategy === 'reliable'
+      ) {
+        activeFreeLlmStrategy = parsed.strategy;
+      }
+      if (Array.isArray(parsed.tokens)) {
+        gatewayTokens.splice(
+          0,
+          gatewayTokens.length,
+          ...parsed.tokens.map((t) => ({ ...t, recentTimestamps: [] }))
+        );
+      }
+      if (Array.isArray(parsed.revokedTokenIds)) {
+        parsed.revokedTokenIds.forEach((id) => revokedTokenIds.add(id));
+      }
+      if (Array.isArray(parsed.chains) && parsed.chains.length > 0) {
+        customFallbackChains.splice(0, customFallbackChains.length, ...parsed.chains);
+      }
+      return;
+    } catch {
+      continue;
+    }
+  }
+}
+
+loadFreeLlmStore();
+
 function hashGatewayToken(rawToken: string): string {
   return createHash('sha256').update(rawToken).digest('hex');
 }
@@ -371,12 +486,13 @@ function safeHashEqual(aHex: string, bHex: string): boolean {
   return timingSafeEqual(aBuf, bBuf);
 }
 
-function generateGatewayPlaintextToken(): { raw: string; hash: string; masked: string } {
-  const entropy = randomBytes(24).toString('base64url');
-  const raw = `freellmapi-${entropy}`;
+function generateGatewayPlaintextToken(tokenIdOverride?: string): { id: string; raw: string; hash: string; masked: string } {
+  const id = tokenIdOverride || `tok-${Date.now().toString(36)}-${randomBytes(3).toString('hex')}`;
+  const sig = signTokenId(id);
+  const raw = `freellmapi-s1.${id}.${sig}`;
   const hash = hashGatewayToken(raw);
-  const masked = `${raw.slice(0, 15)}...${raw.slice(-4)}`;
-  return { raw, hash, masked };
+  const masked = `${raw.slice(0, 18)}...${raw.slice(-4)}`;
+  return { id, raw, hash, masked };
 }
 
 function toPublicToken(t: GatewayTokenRecord): GatewayTokenPublic {
@@ -447,16 +563,47 @@ function verifyGatewayRequestAuth(req: ApiRequest, requestedStrategy: FreeLlmStr
     }
   }
 
-  // Match against issued hashed gateway tokens
+  // Detect accidentally copied masked previews or template placeholders
+  if (presented.includes('...') && presented.startsWith('freellmapi-')) {
+    return {
+      ok: false,
+      status: 401,
+      code: 'masked_token_used',
+      message:
+        'You sent a masked token preview containing "...". Rotate or create a new token in FreeLLM Router -> API Tokens and copy the full unmasked freellmapi-s1... value.',
+    };
+  }
+  if (presented === 'freellmapi-YOUR_TOKEN' || presented === 'YOUR_TOKEN_HERE') {
+    if (gatewayAuthMode === 'required') {
+      return {
+        ok: false,
+        status: 401,
+        code: 'placeholder_token_used',
+        message: 'Replace placeholder token with a real freellmapi-s1... token from FreeLLM Router -> API Tokens.',
+      };
+    }
+    return { ok: true, tokenRecord: null, tokenLabel: 'open-access-placeholder' };
+  }
+
+  // Match against persisted hashed gateway tokens
   const matched = gatewayTokens.find((t) => safeHashEqual(presentedHash, t.tokenHash));
   if (!matched) {
+    // Stateless HMAC check: validates tokens issued on another serverless worker or before restart
+    const stateless = verifyStatelessSignedToken(presented);
+    if (stateless.valid && !revokedTokenIds.has(stateless.tokenId)) {
+      return { ok: true, tokenRecord: null, tokenLabel: `signed:${stateless.tokenId}` };
+    }
+
     // Only reject unknown tokens if auth is required OR the caller presented a freellmapi-* token
     if (gatewayAuthMode === 'required' || presented.startsWith('freellmapi-')) {
       return {
         ok: false,
         status: 401,
         code: 'invalid_api_key',
-        message: 'Invalid or revoked FreeLLM API token.',
+        message:
+          revokedTokenIds.has(stateless.tokenId)
+            ? 'This API token was revoked.'
+            : 'Invalid or revoked FreeLLM API token. Issue a new token in FreeLLM Router -> API Tokens.',
       };
     }
     return { ok: true, tokenRecord: null, tokenLabel: 'external-placeholder' };
@@ -2428,7 +2575,10 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
   const method = (req.method || 'GET').toUpperCase();
   const parsedUrl = new URL(req.url || '/', 'http://localhost');
   const rawPath = pathnameOverride || parsedUrl.searchParams.get('__path') || parsedUrl.pathname;
-  const pathname = rawPath.replace(/\/+$/, '') || '/';
+  // Normalize trailing slashes and accidental double /v1/v1/* (e.g., when ANTHROPIC_BASE_URL includes /v1)
+  const pathname = (rawPath.replace(/\/+$/, '') || '/')
+    .replace(/^\/api\/openclaw\/v1\/v1(\/|$)/, '/api/openclaw/v1$1')
+    .replace(/^\/api\/v1(\/|$)/, '/api/openclaw/v1$1');
 
   try {
     if (method === 'OPTIONS') {
@@ -2587,7 +2737,7 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
 
         const generated = generateGatewayPlaintextToken();
         const record: GatewayTokenRecord = {
-          id: `tok-${Date.now().toString(36)}-${randomBytes(3).toString('hex')}`,
+          id: generated.id,
           label,
           tokenHash: generated.hash,
           maskedToken: generated.masked,
@@ -2605,6 +2755,7 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
           recentTimestamps: [],
         };
         gatewayTokens.unshift(record);
+        saveFreeLlmStore();
         sendJson(res, 201, {
           ok: true,
           token: toPublicToken(record),
@@ -2619,7 +2770,9 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
           sendJson(res, 404, { error: 'Token not found' });
           return;
         }
+        revokedTokenIds.add(id);
         gatewayTokens.splice(idx, 1);
+        saveFreeLlmStore();
         sendJson(res, 200, { ok: true, deletedId: id });
         return;
       }
@@ -2633,6 +2786,7 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
         return;
       }
       target.enabled = typeof body.enabled === 'boolean' ? body.enabled : !target.enabled;
+      saveFreeLlmStore();
       sendJson(res, 200, { ok: true, token: toPublicToken(target) });
       return;
     }
@@ -2644,9 +2798,12 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
         sendJson(res, 404, { error: 'Token not found' });
         return;
       }
+      revokedTokenIds.add(target.id);
       const generated = generateGatewayPlaintextToken();
+      target.id = generated.id;
       target.tokenHash = generated.hash;
       target.maskedToken = generated.masked;
+      saveFreeLlmStore();
       sendJson(res, 200, {
         ok: true,
         token: toPublicToken(target),
@@ -2662,6 +2819,7 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
         return;
       }
       gatewayAuthMode = body.mode;
+      saveFreeLlmStore();
       sendJson(res, 200, { ok: true, authMode: gatewayAuthMode });
       return;
     }
@@ -2697,6 +2855,7 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
         } else {
           customFallbackChains.unshift(chain);
         }
+        saveFreeLlmStore();
         sendJson(res, 201, { ok: true, chain, chains: customFallbackChains });
         return;
       }
@@ -2708,6 +2867,7 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
           return;
         }
         customFallbackChains.splice(idx, 1);
+        saveFreeLlmStore();
         sendJson(res, 200, { ok: true, deletedId: id, chains: customFallbackChains });
         return;
       }
@@ -2754,6 +2914,7 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
         return;
       }
       activeFreeLlmStrategy = body.strategy as FreeLlmStrategy;
+      saveFreeLlmStore();
       sendJson(res, 200, {
         ok: true,
         strategy: activeFreeLlmStrategy,
@@ -4522,6 +4683,19 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
       const { strategy } = resolveStrategyFromAlias(body.model);
       const auth = verifyGatewayRequestAuth(req, strategy);
       if (!auth.ok) {
+        recordTailmateLog({
+          method: 'POST',
+          path: '/v1/messages',
+          clientIp: String(req.headers['x-forwarded-for'] || '127.0.0.1'),
+          userAgent: String(req.headers['user-agent'] || 'Claude-Code'),
+          providerId: 'gateway-auth',
+          modelId: body.model || 'unknown',
+          latencyMs: 1,
+          status: auth.status,
+          recoveredByFallback: false,
+          fallbackReason: `Auth rejected (${auth.code}): ${auth.message}`,
+          responsePreview: `${auth.status} ${auth.code}: ${auth.message}`,
+        });
         sendJson(res, auth.status, {
           type: 'error',
           error: { type: auth.status === 429 ? 'rate_limit_error' : 'authentication_error', message: auth.message },
