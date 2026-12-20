@@ -73,7 +73,7 @@ const DEFAULT_STATE: PersistedState = {
 
 const NAV_ITEMS: Array<{ id: NavTab; label: string; Icon: typeof Layers }> = [
   { id: 'overview', label: 'Model Switcher', Icon: Layers },
-  { id: 'freellm', label: 'FreeLLM Router', Icon: Gauge },
+  { id: 'freellm', label: 'Models & API', Icon: Gauge },
   { id: 'tailmate', label: 'TailMate Logs', Icon: Terminal },
   { id: 'discord-cron', label: 'Discord & Cron', Icon: Bell },
   { id: 'setup', label: 'Setup Guide', Icon: BookOpen },
@@ -697,7 +697,12 @@ export default function App() {
           )}
 
           {activeTab === 'freellm' && (
-            <FreeLlmHub onNavigateTab={(t) => setActiveTab(t)} />
+            <FreeLlmHub
+              primaryProvider={state.primaryProvider}
+              primaryModel={state.primaryModel}
+              onSelectModel={handleSelectModel}
+              onNavigateTab={(t) => setActiveTab(t)}
+            />
           )}
 
           {activeTab === 'tailmate' && (

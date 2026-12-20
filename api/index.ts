@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, timingSafeEqual } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
@@ -185,43 +185,111 @@ export type VirtualModelAlias =
   | 'auto:smart'
   | 'auto:reliable';
 
-export type TokenScope = 'all' | 'balanced' | 'fastest' | 'smartest' | 'reliable';
+export type MediaModelCategory = 'image' | 'video' | 'embedding';
 
-export interface GatewayTokenRecord {
+export interface MediaModelSpec {
   id: string;
   label: string;
-  tokenHash: string;
-  maskedToken: string;
-  allowedScope: TokenScope;
-  rpmLimit: number;
-  dailyTokenBudget: number;
-  enabled: boolean;
-  createdAt: string;
-  lastUsedAt: string | null;
-  lastRoute: string | null;
-  requestsCount: number;
-  promptTokens: number;
-  completionTokens: number;
-  totalTokens: number;
-  recentTimestamps: number[];
+  providerId: string;
+  category: MediaModelCategory;
+  endpoint: string;
+  authRequiredLabel: string;
+  description: string;
+  defaultSize?: string;
+  configured?: boolean;
+  available?: boolean;
 }
 
-export interface GatewayTokenPublic {
-  id: string;
-  label: string;
-  maskedToken: string;
-  allowedScope: TokenScope;
-  rpmLimit: number;
-  dailyTokenBudget: number;
-  enabled: boolean;
-  createdAt: string;
-  lastUsedAt: string | null;
-  lastRoute: string | null;
-  requestsCount: number;
-  promptTokens: number;
-  completionTokens: number;
-  totalTokens: number;
-}
+export const MEDIA_MODELS: MediaModelSpec[] = [
+  {
+    id: 'flux',
+    label: 'Pollinations Flux (Default)',
+    providerId: 'pollinations',
+    category: 'image',
+    endpoint: '/v1/images/generations',
+    authRequiredLabel: 'Zero-Key Free',
+    description: 'General-purpose high-fidelity image generation with zero upstream API key required.',
+    defaultSize: '1024x1024',
+  },
+  {
+    id: 'flux-realism',
+    label: 'Flux Realism',
+    providerId: 'pollinations',
+    category: 'image',
+    endpoint: '/v1/images/generations',
+    authRequiredLabel: 'Zero-Key Free',
+    description: 'Photorealistic portraits, products, and editorial photography.',
+    defaultSize: '1024x1024',
+  },
+  {
+    id: 'flux-anime',
+    label: 'Flux Anime',
+    providerId: 'pollinations',
+    category: 'image',
+    endpoint: '/v1/images/generations',
+    authRequiredLabel: 'Zero-Key Free',
+    description: 'Clean stylized anime and illustrated character artwork.',
+    defaultSize: '1024x1024',
+  },
+  {
+    id: 'flux-3d',
+    label: 'Flux 3D Render',
+    providerId: 'pollinations',
+    category: 'image',
+    endpoint: '/v1/images/generations',
+    authRequiredLabel: 'Zero-Key Free',
+    description: 'Isometric, stylized, and octane-like 3D assets.',
+    defaultSize: '1024x1024',
+  },
+  {
+    id: 'turbo',
+    label: 'SDXL Turbo (Fast)',
+    providerId: 'pollinations',
+    category: 'image',
+    endpoint: '/v1/images/generations',
+    authRequiredLabel: 'Zero-Key Free',
+    description: 'Ultra-fast draft image synthesis for rapid iteration.',
+    defaultSize: '1024x1024',
+  },
+  {
+    id: 'pollinations-motion-16x9',
+    label: 'Motion Sequence 16:9',
+    providerId: 'pollinations',
+    category: 'video',
+    endpoint: '/v1/images/generations',
+    authRequiredLabel: 'Zero-Key Free',
+    description: 'Widescreen 1024x576 cinematic motion sequence storyboard frame.',
+    defaultSize: '1024x576',
+  },
+  {
+    id: 'pollinations-motion-square',
+    label: 'Loop Animation 1:1',
+    providerId: 'pollinations',
+    category: 'video',
+    endpoint: '/v1/images/generations',
+    authRequiredLabel: 'Zero-Key Free',
+    description: 'Square 1024x1024 animated loop keyframe for Discord and feeds.',
+    defaultSize: '1024x1024',
+  },
+  {
+    id: 'nvidia/nv-embedqa-e5-v5',
+    label: 'NVIDIA NV-EmbedQA E5 v5',
+    providerId: 'nvidia',
+    category: 'embedding',
+    endpoint: '/v1/embeddings',
+    authRequiredLabel: 'NVIDIA_API_KEY',
+    description: 'Production retrieval and semantic search embeddings (1024-dim).',
+  },
+  {
+    id: 'nvidia/llama-3.2-nv-embedqa-1b-v2',
+    label: 'Llama 3.2 NV-EmbedQA 1B v2',
+    providerId: 'nvidia',
+    category: 'embedding',
+    endpoint: '/v1/embeddings',
+    authRequiredLabel: 'NVIDIA_API_KEY',
+    description: 'Multilingual dense embeddings optimized for low-latency RAG.',
+  },
+];
 
 export interface CustomFallbackChain {
   id: string;
@@ -320,15 +388,13 @@ const VIRTUAL_ALIASES: Array<{ id: VirtualModelAlias; strategy: FreeLlmStrategy;
   { id: 'auto:reliable', strategy: 'reliable', description: 'Namespaced highest-reliability routing profile' },
 ];
 
-let activeFreeLlmStrategy: FreeLlmStrategy = 'balanced';
-let gatewayAuthMode: 'optional' | 'required' = 'optional';
+let activeFreeLlmStrategy: FreeLlmStrategy = 'manual';
 let freeLlmTotalRouted = 0;
 let freeLlmFailoversTriggered = 0;
 let freeLlmTotalPromptTokens = 0;
 let freeLlmTotalCompletionTokens = 0;
 let freeLlmTotalRateLimitsCaught = 0;
 const modelTelemetryMap = new Map<string, ModelTelemetry>();
-const gatewayTokens: GatewayTokenRecord[] = [];
 const gatewayRouteTraces: GatewayRouteTrace[] = [];
 const MAX_ROUTE_TRACES = 60;
 
@@ -367,33 +433,6 @@ const FREELM_STORE_CANDIDATES = [
   path.join('/tmp', 'freellm-store.json'),
 ];
 
-const SERVER_EPHEMERAL_HMAC_SECRET = randomBytes(32).toString('hex');
-function getTokenSigningSecret(): string {
-  return (
-    process.env.FREELLM_API_TOKEN ||
-    process.env.OPENCLAW_GATEWAY_SECRET ||
-    SERVER_EPHEMERAL_HMAC_SECRET
-  );
-}
-
-function signTokenId(id: string): string {
-  return createHmac('sha256', getTokenSigningSecret()).update(`freellm-v1:${id}`).digest('base64url').slice(0, 32);
-}
-
-function verifyStatelessSignedToken(raw: string): { valid: boolean; tokenId: string } {
-  // Format: freellmapi-s1.<id>.<sig>
-  const match = /^freellmapi-s1\.([a-zA-Z0-9_-]+)\.([a-zA-Z0-9_-]+)$/.exec(raw);
-  if (!match) return { valid: false, tokenId: '' };
-  const [, tokenId, sig] = match;
-  const expected = signTokenId(tokenId);
-  if (safeHashEqual(sig, expected)) {
-    return { valid: true, tokenId };
-  }
-  return { valid: false, tokenId };
-}
-
-const revokedTokenIds = new Set<string>();
-
 function resolveWritableStorePath(): string {
   for (const candidate of FREELM_STORE_CANDIDATES) {
     try {
@@ -416,10 +455,6 @@ function saveFreeLlmStore() {
       file,
       JSON.stringify(
         {
-          authMode: gatewayAuthMode,
-          strategy: activeFreeLlmStrategy,
-          tokens: gatewayTokens.map(({ recentTimestamps: _rt, ...rest }) => rest),
-          revokedTokenIds: Array.from(revokedTokenIds),
           chains: customFallbackChains,
         },
         null,
@@ -433,7 +468,7 @@ function saveFreeLlmStore() {
       // ignore stat errors
     }
   } catch {
-    // Non-fatal in locked-down runtimes; HMAC tokens still validate statelessly
+    // Non-fatal in locked-down runtimes
   }
 }
 
@@ -444,34 +479,8 @@ function loadFreeLlmStore(onlyIfChanged = false) {
       const mtimeMs = statSync(candidate).mtimeMs;
       if (onlyIfChanged && mtimeMs <= lastStoreMtimeMs) return;
       const parsed = JSON.parse(readFileSync(candidate, 'utf8')) as {
-        authMode?: 'optional' | 'required';
-        strategy?: FreeLlmStrategy;
-        tokens?: Array<Omit<GatewayTokenRecord, 'recentTimestamps'>>;
-        revokedTokenIds?: string[];
         chains?: CustomFallbackChain[];
       };
-      if (parsed.authMode === 'optional' || parsed.authMode === 'required') {
-        gatewayAuthMode = parsed.authMode;
-      }
-      if (
-        parsed.strategy === 'manual' ||
-        parsed.strategy === 'balanced' ||
-        parsed.strategy === 'fastest' ||
-        parsed.strategy === 'smartest' ||
-        parsed.strategy === 'reliable'
-      ) {
-        activeFreeLlmStrategy = parsed.strategy;
-      }
-      if (Array.isArray(parsed.tokens)) {
-        gatewayTokens.splice(
-          0,
-          gatewayTokens.length,
-          ...parsed.tokens.map((t) => ({ ...t, recentTimestamps: [] }))
-        );
-      }
-      if (Array.isArray(parsed.revokedTokenIds)) {
-        parsed.revokedTokenIds.forEach((id) => revokedTokenIds.add(id));
-      }
       if (Array.isArray(parsed.chains) && parsed.chains.length > 0) {
         customFallbackChains.splice(0, customFallbackChains.length, ...parsed.chains);
       }
@@ -496,34 +505,6 @@ function safeHashEqual(aHex: string, bHex: string): boolean {
   return timingSafeEqual(aBuf, bBuf);
 }
 
-function generateGatewayPlaintextToken(tokenIdOverride?: string): { id: string; raw: string; hash: string; masked: string } {
-  const id = tokenIdOverride || `tok-${Date.now().toString(36)}-${randomBytes(3).toString('hex')}`;
-  const sig = signTokenId(id);
-  const raw = `freellmapi-s1.${id}.${sig}`;
-  const hash = hashGatewayToken(raw);
-  const masked = `${raw.slice(0, 18)}...${raw.slice(-4)}`;
-  return { id, raw, hash, masked };
-}
-
-function toPublicToken(t: GatewayTokenRecord): GatewayTokenPublic {
-  return {
-    id: t.id,
-    label: t.label,
-    maskedToken: t.maskedToken,
-    allowedScope: t.allowedScope,
-    rpmLimit: t.rpmLimit,
-    dailyTokenBudget: t.dailyTokenBudget,
-    enabled: t.enabled,
-    createdAt: t.createdAt,
-    lastUsedAt: t.lastUsedAt,
-    lastRoute: t.lastRoute,
-    requestsCount: t.requestsCount,
-    promptTokens: t.promptTokens,
-    completionTokens: t.completionTokens,
-    totalTokens: t.totalTokens,
-  };
-}
-
 function extractGatewayTokenFromRequest(req: ApiRequest): string {
   const authHeader = req.headers['authorization'];
   if (typeof authHeader === 'string' && /^bearer\s+/i.test(authHeader.trim())) {
@@ -536,9 +517,8 @@ function extractGatewayTokenFromRequest(req: ApiRequest): string {
   return '';
 }
 
-function verifyGatewayRequestAuth(req: ApiRequest, requestedStrategy: FreeLlmStrategy): {
+function verifyGatewayRequestAuth(req: ApiRequest): {
   ok: true;
-  tokenRecord: GatewayTokenRecord | null;
   tokenLabel: string;
 } | {
   ok: false;
@@ -546,119 +526,38 @@ function verifyGatewayRequestAuth(req: ApiRequest, requestedStrategy: FreeLlmStr
   code: string;
   message: string;
 } {
-  const presented = extractGatewayTokenFromRequest(req);
+  const openclawSecret = (process.env.OPENCLAW_GATEWAY_SECRET || '').trim();
+  const freellmEnvToken = (process.env.FREELLM_API_TOKEN || '').trim();
 
+  // If neither secret env var is set on the server, allow open access (useful for local preview)
+  if (!openclawSecret && !freellmEnvToken) {
+    return { ok: true, tokenLabel: 'open-access' };
+  }
+
+  const presented = extractGatewayTokenFromRequest(req).trim();
   if (!presented) {
-    if (gatewayAuthMode === 'required') {
-      return {
-        ok: false,
-        status: 401,
-        code: 'missing_api_key',
-        message: 'Missing API token. Supply Authorization: Bearer freellmapi-... or x-api-key header.',
-      };
-    }
-    return { ok: true, tokenRecord: null, tokenLabel: 'open-access' };
+    return {
+      ok: false,
+      status: 401,
+      code: 'missing_api_key',
+      message: 'Missing API secret. Pass Authorization: Bearer <OPENCLAW_GATEWAY_SECRET> or x-api-key header.',
+    };
   }
 
-  // Allow server-side master env token if configured
-  const masterCandidates = [
-    process.env.FREELLM_API_TOKEN || '',
-    process.env.OPENCLAW_GATEWAY_SECRET || '',
-  ].filter(Boolean);
   const presentedHash = hashGatewayToken(presented);
-
-  for (const master of masterCandidates) {
-    if (safeHashEqual(presentedHash, hashGatewayToken(master))) {
-      return { ok: true, tokenRecord: null, tokenLabel: 'env-master-token' };
-    }
+  if (openclawSecret && safeHashEqual(presentedHash, hashGatewayToken(openclawSecret))) {
+    return { ok: true, tokenLabel: 'OPENCLAW_GATEWAY_SECRET' };
+  }
+  if (freellmEnvToken && safeHashEqual(presentedHash, hashGatewayToken(freellmEnvToken))) {
+    return { ok: true, tokenLabel: 'FREELLM_API_TOKEN' };
   }
 
-  // Detect accidentally copied masked previews or template placeholders
-  if (presented.includes('...') && presented.startsWith('freellmapi-')) {
-    return {
-      ok: false,
-      status: 401,
-      code: 'masked_token_used',
-      message:
-        'You sent a masked token preview containing "...". Rotate or create a new token in FreeLLM Router -> API Tokens and copy the full unmasked freellmapi-s1... value.',
-    };
-  }
-  if (presented === 'freellmapi-YOUR_TOKEN' || presented === 'YOUR_TOKEN_HERE') {
-    if (gatewayAuthMode === 'required') {
-      return {
-        ok: false,
-        status: 401,
-        code: 'placeholder_token_used',
-        message: 'Replace placeholder token with a real freellmapi-s1... token from FreeLLM Router -> API Tokens.',
-      };
-    }
-    return { ok: true, tokenRecord: null, tokenLabel: 'open-access-placeholder' };
-  }
-
-  // Match against persisted hashed gateway tokens
-  const matched = gatewayTokens.find((t) => safeHashEqual(presentedHash, t.tokenHash));
-  if (!matched) {
-    // Stateless HMAC check: validates tokens issued on another serverless worker or before restart
-    const stateless = verifyStatelessSignedToken(presented);
-    if (stateless.valid && !revokedTokenIds.has(stateless.tokenId)) {
-      return { ok: true, tokenRecord: null, tokenLabel: `signed:${stateless.tokenId}` };
-    }
-
-    // Only reject unknown tokens if auth is required OR the caller presented a freellmapi-* token
-    if (gatewayAuthMode === 'required' || presented.startsWith('freellmapi-')) {
-      return {
-        ok: false,
-        status: 401,
-        code: 'invalid_api_key',
-        message:
-          revokedTokenIds.has(stateless.tokenId)
-            ? 'This API token was revoked.'
-            : 'Invalid or revoked FreeLLM API token. Issue a new token in FreeLLM Router -> API Tokens.',
-      };
-    }
-    return { ok: true, tokenRecord: null, tokenLabel: 'external-placeholder' };
-  }
-
-  if (!matched.enabled) {
-    return {
-      ok: false,
-      status: 401,
-      code: 'token_disabled',
-      message: `API token "${matched.label}" is currently paused.`,
-    };
-  }
-
-  if (matched.allowedScope !== 'all' && matched.allowedScope !== requestedStrategy) {
-    return {
-      ok: false,
-      status: 403,
-      code: 'scope_denied',
-      message: `API token "${matched.label}" is scoped to "${matched.allowedScope}" and cannot invoke "${requestedStrategy}".`,
-    };
-  }
-
-  if (matched.dailyTokenBudget > 0 && matched.totalTokens >= matched.dailyTokenBudget) {
-    return {
-      ok: false,
-      status: 429,
-      code: 'token_budget_exceeded',
-      message: `API token "${matched.label}" exceeded its daily token budget (${matched.dailyTokenBudget.toLocaleString()} tokens).`,
-    };
-  }
-
-  const now = Date.now();
-  matched.recentTimestamps = matched.recentTimestamps.filter((ts) => now - ts < 60_000);
-  if (matched.rpmLimit > 0 && matched.recentTimestamps.length >= matched.rpmLimit) {
-    return {
-      ok: false,
-      status: 429,
-      code: 'token_rate_limited',
-      message: `API token "${matched.label}" exceeded its rate limit (${matched.rpmLimit} RPM).`,
-    };
-  }
-  matched.recentTimestamps.push(now);
-
-  return { ok: true, tokenRecord: matched, tokenLabel: matched.label };
+  return {
+    ok: false,
+    status: 401,
+    code: 'invalid_gateway_secret',
+    message: 'Invalid API secret. Value does not match OPENCLAW_GATEWAY_SECRET configured on this server.',
+  };
 }
 
 function recordGatewayAnalytics(params: {
@@ -666,7 +565,6 @@ function recordGatewayAnalytics(params: {
   requestedModel: string;
   providerId: string;
   modelId: string;
-  tokenRecord: GatewayTokenRecord | null;
   tokenLabel: string;
   status: number;
   latencyMs: number;
@@ -705,17 +603,6 @@ function recordGatewayAnalytics(params: {
     if (params.status === 429) prev.rateLimits += 1;
   }
   providerAnalyticsMap.set(params.providerId, prev);
-
-  if (params.tokenRecord) {
-    params.tokenRecord.requestsCount += 1;
-    params.tokenRecord.lastUsedAt = new Date().toISOString();
-    params.tokenRecord.lastRoute = routedVia;
-    if (params.status >= 200 && params.status < 300) {
-      params.tokenRecord.promptTokens += params.promptTokens;
-      params.tokenRecord.completionTokens += params.completionTokens;
-      params.tokenRecord.totalTokens += totalTokens;
-    }
-  }
 
   gatewayRouteTraces.unshift({
     id: `tr-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
@@ -1043,7 +930,7 @@ function resolveStrategyFromAlias(modelName?: string): { strategy: FreeLlmStrate
   return { strategy: activeFreeLlmStrategy, isVirtualAlias: false };
 }
 
-function getRankedRouteCandidates(strategy: FreeLlmStrategy = activeFreeLlmStrategy): RankedRouteCandidate[] {
+function getRankedRouteCandidates(_strategy?: FreeLlmStrategy): RankedRouteCandidate[] {
   const now = Date.now();
   const seen = new Set<string>();
   const uniqueModels: DiscoveredModel[] = [];
@@ -1088,23 +975,10 @@ function getRankedRouteCandidates(strategy: FreeLlmStrategy = activeFreeLlmStrat
 
     const speedScore = Math.max(15, Math.min(100, Math.round(100 - Math.max(0, tel.avgLatencyMs - 150) / 18)));
     const capabilityScore = computeCapabilityScore(model);
-
-    let compositeScore: number;
-    if (strategy === 'fastest') {
-      compositeScore = Math.round(speedScore * 0.65 + reliabilityScore * 0.25 + capabilityScore * 0.1);
-    } else if (strategy === 'smartest') {
-      compositeScore = Math.round(capabilityScore * 0.65 + reliabilityScore * 0.25 + speedScore * 0.1);
-    } else if (strategy === 'reliable') {
-      compositeScore = Math.round(reliabilityScore * 0.7 + speedScore * 0.15 + capabilityScore * 0.15);
-    } else if (strategy === 'manual') {
-      const isPrimary = model.providerId === activeRouting.primaryProvider && model.id === activeRouting.primaryModel;
-      const fbIdx = activeRouting.fallbackOrder.indexOf(model.providerId);
-      const orderBoost = isPrimary ? 100 : Math.max(0, 70 - (fbIdx === -1 ? 5 : fbIdx) * 12);
-      compositeScore = Math.round(orderBoost * 0.7 + reliabilityScore * 0.3);
-    } else {
-      // balanced
-      compositeScore = Math.round(speedScore * 0.33 + capabilityScore * 0.34 + reliabilityScore * 0.33);
-    }
+    const isPrimary = model.providerId === activeRouting.primaryProvider && model.id === activeRouting.primaryModel;
+    const fbIdx = activeRouting.fallbackOrder.indexOf(model.providerId);
+    const orderBoost = isPrimary ? 100 : Math.max(0, 75 - (fbIdx === -1 ? 5 : fbIdx) * 10);
+    const compositeScore = Math.round(orderBoost * 0.65 + reliabilityScore * 0.25 + speedScore * 0.1);
 
     const keyPool =
       model.providerId === 'nvidia' || model.providerId === 'github' || model.providerId === 'openrouter'
@@ -1145,11 +1019,21 @@ function getRankedRouteCandidates(strategy: FreeLlmStrategy = activeFreeLlmStrat
     };
   });
 
+  // Simple deterministic order: selected primary -> healthy verified models by fallback order -> cooling/unconfigured last
   ranked.sort((a, b) => {
+    const aPrimary = a.providerId === activeRouting.primaryProvider && a.modelId === activeRouting.primaryModel;
+    const bPrimary = b.providerId === activeRouting.primaryProvider && b.modelId === activeRouting.primaryModel;
     if (a.available !== b.available) return a.available ? -1 : 1;
+    if (aPrimary !== bPrimary && a.available && b.available) return aPrimary ? -1 : 1;
+    if (a.configured !== b.configured) return a.configured ? -1 : 1;
     if (a.cooldownRemainingSec === 0 && b.cooldownRemainingSec > 0) return -1;
     if (a.cooldownRemainingSec > 0 && b.cooldownRemainingSec === 0) return 1;
-    if (b.compositeScore !== a.compositeScore) return b.compositeScore - a.compositeScore;
+    if (aPrimary !== bPrimary) return aPrimary ? -1 : 1;
+    const aIdx = activeRouting.fallbackOrder.indexOf(a.providerId);
+    const bIdx = activeRouting.fallbackOrder.indexOf(b.providerId);
+    const rankA = aIdx === -1 ? 99 : aIdx;
+    const rankB = bIdx === -1 ? 99 : bIdx;
+    if (rankA !== rankB) return rankA - rankB;
     return a.avgLatencyMs - b.avgLatencyMs;
   });
 
@@ -2665,179 +2549,70 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
     }
 
     // -----------------------------------------------------------------------
-    // FreeLLM Smart Router Management APIs
+    // FreeLLM Gateway State & Simple Failover Management APIs
     // -----------------------------------------------------------------------
     if (method === 'GET' && pathname === '/api/freellm/state') {
       loadFreeLlmStore(true);
-      const requestedStrategy = parsedUrl.searchParams.get('strategy') as FreeLlmStrategy | null;
-      const validStrategies: FreeLlmStrategy[] = ['manual', 'balanced', 'fastest', 'smartest', 'reliable'];
-      const viewStrategy =
-        requestedStrategy && validStrategies.includes(requestedStrategy)
-          ? requestedStrategy
-          : activeFreeLlmStrategy;
-      const rankedModels = getRankedRouteCandidates(viewStrategy);
-      const activeCooldowns = rankedModels.filter((m) => m.cooldownRemainingSec > 0);
-      const healthyModels = rankedModels.filter((m) => m.available);
-      const avgCompositeLatencyMs =
-        healthyModels.length > 0
-          ? Math.round(healthyModels.reduce((acc, m) => acc + m.avgLatencyMs, 0) / healthyModels.length)
-          : 0;
+      const openclawSecretConfigured = Boolean((process.env.OPENCLAW_GATEWAY_SECRET || '').trim());
+      const freellmEnvConfigured = Boolean((process.env.FREELLM_API_TOKEN || '').trim());
+      const authRequired = openclawSecretConfigured || freellmEnvConfigured;
+      const nvidiaConfigured = selectActiveProviderKey('nvidia').configured;
+
+      const rankedModels = getRankedRouteCandidates();
+      const modelsWithMeta = rankedModels.map((m) => ({
+        ...m,
+        verified: m.configured && m.cooldownRemainingSec === 0,
+        isPrimary:
+          m.providerId === activeRouting.primaryProvider && m.modelId === activeRouting.primaryModel,
+      }));
+      const mediaModels = MEDIA_MODELS.map((m) => ({
+        ...m,
+        configured: m.providerId === 'nvidia' ? nvidiaConfigured : true,
+        available: m.providerId === 'nvidia' ? nvidiaConfigured : true,
+      }));
+      const activeCooldowns = modelsWithMeta.filter((m) => m.cooldownRemainingSec > 0);
+      const verifiedModels = modelsWithMeta.filter((m) => m.verified);
 
       sendJson(
         res,
         200,
         {
-          strategy: viewStrategy,
-          serverStrategy: activeFreeLlmStrategy,
-          viewStrategy,
-        authMode: gatewayAuthMode,
-        virtualAliases: VIRTUAL_ALIASES,
-        customChains: customFallbackChains,
-        rankedModels,
-        activeCooldowns,
-        keyPools: getKeyPoolSummaries(),
-        metrics: {
-          totalRouted: freeLlmTotalRouted,
-          failoversTriggered: freeLlmFailoversTriggered,
-          activeBreakers: activeCooldowns.length,
-          healthyModels: healthyModels.length,
-          totalModels: rankedModels.length,
-          avgCompositeLatencyMs,
-          totalPromptTokens: freeLlmTotalPromptTokens,
-          totalCompletionTokens: freeLlmTotalCompletionTokens,
-          totalTokens: freeLlmTotalPromptTokens + freeLlmTotalCompletionTokens,
-          rateLimitsCaught: freeLlmTotalRateLimitsCaught,
-          activeTokensCount: gatewayTokens.filter((t) => t.enabled).length,
-        },
-        endpoints: {
-          openaiModels: '/v1/models',
-          openaiChat: '/v1/chat/completions',
-          openaiResponses: '/v1/responses',
-          openaiCompletions: '/v1/completions',
-          openaiEmbeddings: '/v1/embeddings',
-          anthropicMessages: '/v1/messages',
-        },
+          openclawSecretConfigured,
+          authRequired,
+          activePrimary: {
+            providerId: activeRouting.primaryProvider,
+            modelId: activeRouting.primaryModel,
+          },
+          models: modelsWithMeta,
+          mediaModels,
+          activeCooldowns,
+          keyPools: getKeyPoolSummaries(),
+          customChains: customFallbackChains,
+          recentTraces: gatewayRouteTraces.slice(0, 15),
+          metrics: {
+            verifiedCount: verifiedModels.length,
+            totalChatModels: modelsWithMeta.length,
+            mediaCount: mediaModels.length,
+            totalRouted: freeLlmTotalRouted,
+            failoversTriggered: freeLlmFailoversTriggered,
+            activeBreakers: activeCooldowns.length,
+            totalPromptTokens: freeLlmTotalPromptTokens,
+            totalCompletionTokens: freeLlmTotalCompletionTokens,
+            totalTokens: freeLlmTotalPromptTokens + freeLlmTotalCompletionTokens,
+            rateLimitsCaught: freeLlmTotalRateLimitsCaught,
+          },
+          endpoints: {
+            openaiModels: '/v1/models',
+            openaiChat: '/v1/chat/completions',
+            openaiResponses: '/v1/responses',
+            openaiCompletions: '/v1/completions',
+            openaiEmbeddings: '/v1/embeddings',
+            openaiImages: '/v1/images/generations',
+            anthropicMessages: '/v1/messages',
+          },
         },
         { 'Cache-Control': 'no-store, no-cache, must-revalidate' }
       );
-      return;
-    }
-
-    // Gateway API Token CRUD & Auth Enforcement
-    if (pathname === '/api/freellm/tokens') {
-      if (method === 'GET') {
-        sendJson(res, 200, {
-          authMode: gatewayAuthMode,
-          masterEnvConfigured: Boolean(process.env.FREELLM_API_TOKEN || process.env.OPENCLAW_GATEWAY_SECRET),
-          tokens: gatewayTokens.map(toPublicToken),
-        });
-        return;
-      }
-      if (method === 'POST') {
-        const body = (await readJsonBody(req)) as {
-          label?: string;
-          allowedScope?: TokenScope;
-          rpmLimit?: number;
-          dailyTokenBudget?: number;
-        };
-        const label = (body.label || '').trim().slice(0, 60) || `Gateway Token ${gatewayTokens.length + 1}`;
-        const validScopes: TokenScope[] = ['all', 'balanced', 'fastest', 'smartest', 'reliable'];
-        const allowedScope = body.allowedScope && validScopes.includes(body.allowedScope) ? body.allowedScope : 'all';
-        const rpmLimit =
-          typeof body.rpmLimit === 'number' && Number.isFinite(body.rpmLimit) && body.rpmLimit >= 0
-            ? Math.min(10000, Math.round(body.rpmLimit))
-            : 60;
-        const dailyTokenBudget =
-          typeof body.dailyTokenBudget === 'number' && Number.isFinite(body.dailyTokenBudget) && body.dailyTokenBudget >= 0
-            ? Math.round(body.dailyTokenBudget)
-            : 250000;
-
-        const generated = generateGatewayPlaintextToken();
-        const record: GatewayTokenRecord = {
-          id: generated.id,
-          label,
-          tokenHash: generated.hash,
-          maskedToken: generated.masked,
-          allowedScope,
-          rpmLimit,
-          dailyTokenBudget,
-          enabled: true,
-          createdAt: new Date().toISOString(),
-          lastUsedAt: null,
-          lastRoute: null,
-          requestsCount: 0,
-          promptTokens: 0,
-          completionTokens: 0,
-          totalTokens: 0,
-          recentTimestamps: [],
-        };
-        gatewayTokens.unshift(record);
-        saveFreeLlmStore();
-        sendJson(res, 201, {
-          ok: true,
-          token: toPublicToken(record),
-          plaintextToken: generated.raw, // Shown once at creation
-        });
-        return;
-      }
-      if (method === 'DELETE') {
-        const id = parsedUrl.searchParams.get('id') || '';
-        const idx = gatewayTokens.findIndex((t) => t.id === id);
-        if (idx === -1) {
-          sendJson(res, 404, { error: 'Token not found' });
-          return;
-        }
-        revokedTokenIds.add(id);
-        gatewayTokens.splice(idx, 1);
-        saveFreeLlmStore();
-        sendJson(res, 200, { ok: true, deletedId: id });
-        return;
-      }
-    }
-
-    if (method === 'POST' && pathname === '/api/freellm/tokens/toggle') {
-      const body = (await readJsonBody(req)) as { id?: string; enabled?: boolean };
-      const target = gatewayTokens.find((t) => t.id === body.id);
-      if (!target) {
-        sendJson(res, 404, { error: 'Token not found' });
-        return;
-      }
-      target.enabled = typeof body.enabled === 'boolean' ? body.enabled : !target.enabled;
-      saveFreeLlmStore();
-      sendJson(res, 200, { ok: true, token: toPublicToken(target) });
-      return;
-    }
-
-    if (method === 'POST' && pathname === '/api/freellm/tokens/rotate') {
-      const body = (await readJsonBody(req)) as { id?: string };
-      const target = gatewayTokens.find((t) => t.id === body.id);
-      if (!target) {
-        sendJson(res, 404, { error: 'Token not found' });
-        return;
-      }
-      revokedTokenIds.add(target.id);
-      const generated = generateGatewayPlaintextToken();
-      target.id = generated.id;
-      target.tokenHash = generated.hash;
-      target.maskedToken = generated.masked;
-      saveFreeLlmStore();
-      sendJson(res, 200, {
-        ok: true,
-        token: toPublicToken(target),
-        plaintextToken: generated.raw, // Shown once on rotation
-      });
-      return;
-    }
-
-    if (method === 'POST' && pathname === '/api/freellm/tokens/auth-mode') {
-      const body = (await readJsonBody(req)) as { mode?: string };
-      if (body.mode !== 'optional' && body.mode !== 'required') {
-        sendJson(res, 400, { error: 'mode must be "optional" or "required"' });
-        return;
-      }
-      gatewayAuthMode = body.mode;
-      saveFreeLlmStore();
-      sendJson(res, 200, { ok: true, authMode: gatewayAuthMode });
       return;
     }
 
@@ -2920,28 +2695,6 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
         providers,
         recentTraces: gatewayRouteTraces.slice(0, 25),
       });
-      return;
-    }
-
-    if (method === 'POST' && pathname === '/api/freellm/strategy') {
-      const body = (await readJsonBody(req)) as { strategy?: string };
-      const allowed: FreeLlmStrategy[] = ['manual', 'balanced', 'fastest', 'smartest', 'reliable'];
-      if (!body.strategy || !allowed.includes(body.strategy as FreeLlmStrategy)) {
-        sendJson(res, 400, { error: `strategy must be one of: ${allowed.join(', ')}` });
-        return;
-      }
-      activeFreeLlmStrategy = body.strategy as FreeLlmStrategy;
-      saveFreeLlmStore();
-      sendJson(
-        res,
-        200,
-        {
-          ok: true,
-          strategy: activeFreeLlmStrategy,
-          rankedModels: getRankedRouteCandidates(activeFreeLlmStrategy),
-        },
-        { 'Cache-Control': 'no-store, no-cache, must-revalidate' }
-      );
       return;
     }
 
@@ -4330,67 +4083,73 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
       return;
     }
 
-    // OpenAI-compatible model catalog including FreeLLM virtual aliases & custom chains
+    // OpenAI-compatible model catalog including chat, image, video, and embedding models
     if (method === 'GET' && pathname === '/api/openclaw/v1/models') {
-      const auth = verifyGatewayRequestAuth(req, activeFreeLlmStrategy);
+      const auth = verifyGatewayRequestAuth(req);
       if (!auth.ok) {
         sendJson(res, auth.status, { error: { message: auth.message, type: 'authentication_error', code: auth.code } });
         return;
       }
-      const ranked = getRankedRouteCandidates(activeFreeLlmStrategy);
+      const ranked = getRankedRouteCandidates();
+      const nvidiaConfigured = selectActiveProviderKey('nvidia').configured;
       const nowUnix = Math.floor(Date.now() / 1000);
-      const aliasObjects = VIRTUAL_ALIASES.map((a) => ({
-        id: a.id,
+      const autoAlias = {
+        id: 'auto',
         object: 'model',
         created: nowUnix,
-        owned_by: 'freellm-router',
-        description: a.description,
-        strategy: a.strategy,
-      }));
-      const chainObjects = customFallbackChains.map((c) => ({
-        id: c.id,
-        object: 'model',
-        created: Math.floor(new Date(c.createdAt).getTime() / 1000),
-        owned_by: 'freellm-chain',
-        description: c.description,
-        models: c.models,
-      }));
-      const modelObjects = ranked.map((m) => ({
+        owned_by: 'clawmesh-failover',
+        category: 'chat',
+        description: `Routes to ${activeRouting.primaryProvider}/${activeRouting.primaryModel} and auto-switches on failure.`,
+      };
+      const chatObjects = ranked.map((m) => ({
         id: m.modelId,
         object: 'model',
         created: nowUnix,
         owned_by: m.providerId,
+        category: 'chat',
         metadata: {
           label: m.label,
           context_window: m.contextWindow,
-          composite_score: m.compositeScore,
           avg_latency_ms: m.avgLatencyMs,
-          reliability_score: m.reliabilityScore,
           available: m.available,
+          configured: m.configured,
           cooldown_remaining_sec: m.cooldownRemainingSec,
+        },
+      }));
+      const mediaObjects = MEDIA_MODELS.map((m) => ({
+        id: m.id,
+        object: 'model',
+        created: nowUnix,
+        owned_by: m.providerId,
+        category: m.category,
+        metadata: {
+          label: m.label,
+          endpoint: m.endpoint,
+          auth_required: m.authRequiredLabel,
+          available: m.providerId === 'nvidia' ? nvidiaConfigured : true,
+          default_size: m.defaultSize,
         },
       }));
       sendJson(res, 200, {
         object: 'list',
-        strategy: activeFreeLlmStrategy,
-        auth_mode: gatewayAuthMode,
-        data: [...aliasObjects, ...chainObjects, ...modelObjects],
+        auth_required: Boolean((process.env.OPENCLAW_GATEWAY_SECRET || '').trim() || (process.env.FREELLM_API_TOKEN || '').trim()),
+        primary_model: `${activeRouting.primaryProvider}/${activeRouting.primaryModel}`,
+        data: [autoAlias, ...chatObjects, ...mediaObjects],
       });
       return;
     }
 
-    // Shared smart-routed execution helper for all /v1/* completion wire formats
+    // Shared failover execution helper for all /v1/* completion wire formats
     const executeSmartGatewayCompletion = async (params: {
       requestedModel?: string;
       messages: Array<{ role: string; content: string }>;
       maxTokens: number;
       temperature: number;
       sourcePath: string;
-      tokenRecord: GatewayTokenRecord | null;
       tokenLabel: string;
     }) => {
       const { strategy, isVirtualAlias } = resolveStrategyFromAlias(params.requestedModel);
-      const ranked = getRankedRouteCandidates(strategy);
+      const ranked = getRankedRouteCandidates();
       const activeCooldownSkipped = ranked.filter((m) => m.cooldownRemainingSec > 0).length;
 
       // Check if requestedModel matches a custom fallback chain
@@ -4398,7 +4157,8 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
         (c) => c.id === (params.requestedModel || '').trim().toLowerCase()
       );
 
-      // Build ordered execution queue: custom chain -> explicit model -> healthy ranked models
+      // Build simple deterministic failover queue:
+      // explicit requested model (if healthy) -> selected primary -> remaining healthy models in order
       let queue: RankedRouteCandidate[] = [];
       if (matchedChain) {
         for (const chainModelId of matchedChain.models) {
@@ -4531,10 +4291,9 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
 
               recordGatewayAnalytics({
                 endpoint: params.sourcePath,
-                requestedModel: params.requestedModel || strategy,
+                requestedModel: params.requestedModel || activeRouting.primaryModel,
                 providerId: candidate.providerId,
                 modelId: modelToUse,
-                tokenRecord: params.tokenRecord,
                 tokenLabel: params.tokenLabel,
                 status: 200,
                 latencyMs,
@@ -4605,10 +4364,9 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
             });
             recordGatewayAnalytics({
               endpoint: params.sourcePath,
-              requestedModel: params.requestedModel || strategy,
+              requestedModel: params.requestedModel || activeRouting.primaryModel,
               providerId: candidate.providerId,
               modelId: modelToUse,
-              tokenRecord: params.tokenRecord,
               tokenLabel: params.tokenLabel,
               status: upstream.status,
               latencyMs,
@@ -4637,10 +4395,9 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
             });
             recordGatewayAnalytics({
               endpoint: params.sourcePath,
-              requestedModel: params.requestedModel || strategy,
+              requestedModel: params.requestedModel || activeRouting.primaryModel,
               providerId: candidate.providerId,
               modelId: candidate.modelId,
-              tokenRecord: params.tokenRecord,
               tokenLabel: params.tokenLabel,
               status: 504,
               latencyMs,
@@ -4702,8 +4459,7 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
         max_tokens?: number;
         temperature?: number;
       };
-      const { strategy } = resolveStrategyFromAlias(body.model);
-      const auth = verifyGatewayRequestAuth(req, strategy);
+      const auth = verifyGatewayRequestAuth(req);
       if (!auth.ok) {
         recordTailmateLog({
           method: 'POST',
@@ -4754,7 +4510,6 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
         maxTokens: body.max_tokens || 1024,
         temperature: body.temperature ?? 0.2,
         sourcePath: '/v1/messages',
-        tokenRecord: auth.tokenRecord,
         tokenLabel: auth.tokenLabel,
       });
 
@@ -4811,8 +4566,7 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
         max_output_tokens?: number;
         temperature?: number;
       };
-      const { strategy } = resolveStrategyFromAlias(body.model);
-      const auth = verifyGatewayRequestAuth(req, strategy);
+      const auth = verifyGatewayRequestAuth(req);
       if (!auth.ok) {
         sendJson(res, auth.status, { error: { message: auth.message, type: 'authentication_error', code: auth.code } });
         return;
@@ -4843,7 +4597,6 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
         maxTokens: body.max_output_tokens || 1024,
         temperature: body.temperature ?? 0.2,
         sourcePath: '/v1/responses',
-        tokenRecord: auth.tokenRecord,
         tokenLabel: auth.tokenLabel,
       });
 
@@ -4905,8 +4658,7 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
         max_tokens?: number;
         temperature?: number;
       };
-      const { strategy } = resolveStrategyFromAlias(body.model);
-      const auth = verifyGatewayRequestAuth(req, strategy);
+      const auth = verifyGatewayRequestAuth(req);
       if (!auth.ok) {
         sendJson(res, auth.status, { error: { message: auth.message, type: 'authentication_error', code: auth.code } });
         return;
@@ -4919,7 +4671,6 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
         maxTokens: body.max_tokens || 512,
         temperature: body.temperature ?? 0.2,
         sourcePath: '/v1/completions',
-        tokenRecord: auth.tokenRecord,
         tokenLabel: auth.tokenLabel,
       });
 
@@ -4973,7 +4724,7 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
     // OpenAI-compatible /v1/embeddings endpoint (routes to NVIDIA NIM embeddings when configured)
     if (method === 'POST' && pathname === '/api/openclaw/v1/embeddings') {
       const body = (await readJsonBody(req)) as { model?: string; input?: string | string[] };
-      const auth = verifyGatewayRequestAuth(req, activeFreeLlmStrategy);
+      const auth = verifyGatewayRequestAuth(req);
       if (!auth.ok) {
         sendJson(res, auth.status, { error: { message: auth.message, type: 'authentication_error', code: auth.code } });
         return;
@@ -5016,7 +4767,6 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
           requestedModel: body.model || embedModel,
           providerId: 'nvidia',
           modelId: embedModel,
-          tokenRecord: auth.tokenRecord,
           tokenLabel: auth.tokenLabel,
           status: upstream.status,
           latencyMs,
@@ -5037,6 +4787,112 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
       }
     }
 
+    // OpenAI-compatible /v1/images/generations endpoint (free zero-key Pollinations Flux & SDXL Turbo)
+    if (method === 'POST' && pathname === '/api/openclaw/v1/images/generations') {
+      const body = (await readJsonBody(req)) as {
+        prompt?: string;
+        model?: string;
+        size?: string;
+        n?: number;
+      };
+      const auth = verifyGatewayRequestAuth(req);
+      if (!auth.ok) {
+        recordTailmateLog({
+          method: 'POST',
+          path: '/v1/images/generations',
+          clientIp: String(req.headers['x-forwarded-for'] || '127.0.0.1'),
+          userAgent: String(req.headers['user-agent'] || 'Image-Client'),
+          providerId: 'gateway-auth',
+          modelId: body.model || 'flux',
+          latencyMs: 1,
+          status: auth.status,
+          recoveredByFallback: false,
+          fallbackReason: `Auth rejected (${auth.code}): ${auth.message}`,
+          responsePreview: `${auth.status} ${auth.code}: ${auth.message}`,
+        });
+        sendJson(res, auth.status, {
+          error: { message: auth.message, type: 'authentication_error', code: auth.code },
+        });
+        return;
+      }
+
+      const rawPrompt = (body.prompt || '').trim();
+      if (!rawPrompt) {
+        sendJson(res, 400, {
+          error: { message: 'Missing required field "prompt".', type: 'invalid_request_error' },
+        });
+        return;
+      }
+
+      const startedAt = Date.now();
+      const allowedModels = ['flux', 'flux-realism', 'flux-anime', 'flux-3d', 'turbo', 'pollinations-motion-16x9', 'pollinations-motion-square'];
+      const requestedModel = (body.model || 'flux').trim().toLowerCase();
+      const resolvedModelId = allowedModels.includes(requestedModel) ? requestedModel : 'flux';
+      const pollinationsModel = resolvedModelId.startsWith('pollinations-motion') ? 'flux' : resolvedModelId;
+      const defaultDim = resolvedModelId === 'pollinations-motion-16x9' ? '1024x576' : '1024x1024';
+      const sizeMatch = /^(\d{2,4})x(\d{2,4})$/i.exec((body.size || defaultDim).trim());
+      const width = sizeMatch ? Math.min(2048, Math.max(256, Number(sizeMatch[1]))) : 1024;
+      const height = sizeMatch
+        ? Math.min(2048, Math.max(256, Number(sizeMatch[2])))
+        : resolvedModelId === 'pollinations-motion-16x9'
+        ? 576
+        : 1024;
+      const count = Math.min(4, Math.max(1, Number(body.n) || 1));
+      const suffix =
+        resolvedModelId === 'pollinations-motion-16x9'
+          ? ' cinematic video animation motion sequence 60fps'
+          : resolvedModelId === 'pollinations-motion-square'
+          ? ' seamless animated loop keyframe'
+          : '';
+      const encodedPrompt = encodeURIComponent(rawPrompt + suffix);
+      const data = Array.from({ length: count }, (_, idx) => {
+        const seed = Math.floor(Date.now() % 1_000_000) + idx * 97;
+        return {
+          url: `https://image.pollinations.ai/prompt/${encodedPrompt}?width=${width}&height=${height}&model=${encodeURIComponent(pollinationsModel)}&seed=${seed}&nologo=true`,
+          revised_prompt: rawPrompt,
+        };
+      });
+
+      const latencyMs = Math.max(1, Date.now() - startedAt);
+      recordGatewayAnalytics({
+        endpoint: '/v1/images/generations',
+        requestedModel: body.model || resolvedModelId,
+        providerId: 'pollinations',
+        modelId: resolvedModelId,
+        tokenLabel: auth.tokenLabel,
+        status: 200,
+        latencyMs,
+        promptTokens: Math.ceil(rawPrompt.length / 4),
+        completionTokens: 0,
+        recoveredByFallback: false,
+      });
+      recordTailmateLog({
+        method: 'POST',
+        path: '/v1/images/generations',
+        clientIp: String(req.headers['x-forwarded-for'] || '127.0.0.1'),
+        userAgent: String(req.headers['user-agent'] || 'Image-Client'),
+        providerId: 'pollinations',
+        modelId: resolvedModelId,
+        latencyMs,
+        status: 200,
+        recoveredByFallback: false,
+        requestPayload: { prompt: rawPrompt, model: resolvedModelId, size: `${width}x${height}`, n: count },
+        responsePreview: data[0]?.url || '',
+        responsePayload: { created: Math.floor(Date.now() / 1000), data },
+      });
+
+      sendJson(
+        res,
+        200,
+        { created: Math.floor(Date.now() / 1000), model: resolvedModelId, data },
+        {
+          'X-Routed-Via': `pollinations/${resolvedModelId}`,
+          'X-FreeLLM-Latency-Ms': String(latencyMs),
+        }
+      );
+      return;
+    }
+
     if (method === 'POST' && pathname === '/api/openclaw/v1/chat/completions') {
       const body = (await readJsonBody(req)) as {
         model?: string;
@@ -5044,8 +4900,7 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
         max_tokens?: number;
         temperature?: number;
       };
-      const { strategy } = resolveStrategyFromAlias(body.model);
-      const auth = verifyGatewayRequestAuth(req, strategy);
+      const auth = verifyGatewayRequestAuth(req);
       if (!auth.ok) {
         sendJson(res, auth.status, {
           error: { message: auth.message, type: auth.status === 429 ? 'rate_limit_error' : 'authentication_error', code: auth.code },
@@ -5059,7 +4914,6 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
         maxTokens: body.max_tokens || 600,
         temperature: body.temperature ?? 0.2,
         sourcePath: '/v1/chat/completions',
-        tokenRecord: auth.tokenRecord,
         tokenLabel: auth.tokenLabel,
       });
 
