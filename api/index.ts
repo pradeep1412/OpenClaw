@@ -388,6 +388,33 @@ const VIRTUAL_ALIASES: Array<{ id: VirtualModelAlias; strategy: FreeLlmStrategy;
   { id: 'auto:reliable', strategy: 'reliable', description: 'Namespaced highest-reliability routing profile' },
 ];
 
+export interface SelectedModelSlot {
+  providerId: 'nvidia' | 'github' | 'openrouter' | 'colab' | 'kaggle';
+  modelId: string;
+}
+
+const CLAUDE_SLOT_ALIASES: Array<{ id: string; altId: string; displayName: string; roleLabel: string }> = [
+  {
+    id: 'anthropic/claude-fable-5.2',
+    altId: 'claude-opus-4-6',
+    displayName: 'Primary (Fable / Opus)',
+    roleLabel: 'Slot 1 · Primary',
+  },
+  {
+    id: 'claude-sonnet-4-5',
+    altId: 'anthropic/claude-sonnet-4.5',
+    displayName: 'Backup 2 (Sonnet)',
+    roleLabel: 'Slot 2 · Backup 2',
+  },
+  {
+    id: 'claude-haiku-4-5',
+    altId: 'anthropic/claude-haiku-4.5',
+    displayName: 'Backup 3 (Haiku)',
+    roleLabel: 'Slot 3 · Backup 3',
+  },
+];
+
+let selectedModelSlots: SelectedModelSlot[] = [];
 let activeFreeLlmStrategy: FreeLlmStrategy = 'manual';
 let freeLlmTotalRouted = 0;
 let freeLlmFailoversTriggered = 0;
@@ -456,6 +483,7 @@ function saveFreeLlmStore() {
       JSON.stringify(
         {
           chains: customFallbackChains,
+          selectedModelSlots,
         },
         null,
         2
@@ -480,9 +508,16 @@ function loadFreeLlmStore(onlyIfChanged = false) {
       if (onlyIfChanged && mtimeMs <= lastStoreMtimeMs) return;
       const parsed = JSON.parse(readFileSync(candidate, 'utf8')) as {
         chains?: CustomFallbackChain[];
+        selectedModelSlots?: SelectedModelSlot[];
       };
       if (Array.isArray(parsed.chains) && parsed.chains.length > 0) {
         customFallbackChains.splice(0, customFallbackChains.length, ...parsed.chains);
+      }
+      if (Array.isArray(parsed.selectedModelSlots) && parsed.selectedModelSlots.length > 0) {
+        const validProv = new Set(['nvidia', 'github', 'openrouter', 'colab', 'kaggle']);
+        selectedModelSlots = parsed.selectedModelSlots.filter(
+          (s) => s && validProv.has(s.providerId) && typeof s.modelId === 'string' && s.modelId.trim()
+        );
       }
       lastStoreMtimeMs = mtimeMs;
       return;
@@ -1019,12 +1054,22 @@ function getRankedRouteCandidates(_strategy?: FreeLlmStrategy): RankedRouteCandi
     };
   });
 
-  // Simple deterministic order: selected primary -> healthy verified models by fallback order -> cooling/unconfigured last
+  // Simple deterministic order: selected slots (Slot 1 -> 2 -> 3+) -> healthy verified models -> cooling/unconfigured last
+  const slotIndexOf = (p: string, m: string) =>
+    selectedModelSlots.findIndex((s) => s.providerId === p && s.modelId === m);
+
   ranked.sort((a, b) => {
     const aPrimary = a.providerId === activeRouting.primaryProvider && a.modelId === activeRouting.primaryModel;
     const bPrimary = b.providerId === activeRouting.primaryProvider && b.modelId === activeRouting.primaryModel;
+    const aSlot = slotIndexOf(a.providerId, a.modelId);
+    const bSlot = slotIndexOf(b.providerId, b.modelId);
     if (a.available !== b.available) return a.available ? -1 : 1;
-    if (aPrimary !== bPrimary && a.available && b.available) return aPrimary ? -1 : 1;
+    if (a.available && b.available) {
+      if (aSlot !== -1 && bSlot !== -1 && aSlot !== bSlot) return aSlot - bSlot;
+      if (aSlot !== -1 && bSlot === -1) return -1;
+      if (bSlot !== -1 && aSlot === -1) return 1;
+      if (aPrimary !== bPrimary) return aPrimary ? -1 : 1;
+    }
     if (a.configured !== b.configured) return a.configured ? -1 : 1;
     if (a.cooldownRemainingSec === 0 && b.cooldownRemainingSec > 0) return -1;
     if (a.cooldownRemainingSec > 0 && b.cooldownRemainingSec === 0) return 1;
@@ -2452,7 +2497,7 @@ async function readJsonBody(req: ApiRequest): Promise<Record<string, unknown>> {
   for await (const chunk of req) {
     const buf = typeof chunk === 'string' ? Buffer.from(chunk) : Buffer.from(chunk);
     total += buf.length;
-    if (total > 512 * 1024) break;
+    if (total > 4 * 1024 * 1024) break;
     chunks.push(buf);
   }
   const raw = Buffer.concat(chunks).toString('utf8').trim();
@@ -2551,6 +2596,146 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
     // -----------------------------------------------------------------------
     // FreeLLM Gateway State & Simple Failover Management APIs
     // -----------------------------------------------------------------------
+    const getEffectiveSelectedSlots = (rankedList: RankedRouteCandidate[]): SelectedModelSlot[] => {
+      const validProv = new Set(['nvidia', 'github', 'openrouter', 'colab', 'kaggle']);
+      const result: SelectedModelSlot[] = [];
+      const pushUnique = (providerId: string, modelId: string) => {
+        if (!validProv.has(providerId) || !modelId) return;
+        if (result.some((s) => s.providerId === providerId && s.modelId === modelId)) return;
+        result.push({
+          providerId: providerId as SelectedModelSlot['providerId'],
+          modelId,
+        });
+      };
+
+      // Always keep configured primary synced first unless user explicitly picked slots
+      if (selectedModelSlots.length > 0) {
+        for (const s of selectedModelSlots) {
+          pushUnique(s.providerId, s.modelId);
+        }
+      } else {
+        pushUnique(activeRouting.primaryProvider, activeRouting.primaryModel);
+      }
+
+      // Guarantee minimum 3 selectable live slots by auto-filling from distinct verified/configured models
+      const verifiedFill = rankedList.filter((m) => m.configured && m.cooldownRemainingSec === 0);
+      for (const m of verifiedFill) {
+        if (result.length >= 3) break;
+        pushUnique(m.providerId, m.modelId);
+      }
+      for (const m of rankedList) {
+        if (result.length >= 3) break;
+        pushUnique(m.providerId, m.modelId);
+      }
+      return result;
+    };
+
+    const normalizeMessagesForProvider = (
+      messages: Array<{ role: string; content: string }>,
+      providerId: string
+    ): { messages: Array<{ role: string; content: string }>; trimmed: boolean } => {
+      const systemParts: string[] = [];
+      const turns: Array<{ role: string; content: string }> = [];
+
+      for (const msg of messages) {
+        const content = typeof msg.content === 'string' ? msg.content : String(msg.content ?? '');
+        if (!content.trim()) continue;
+        if (msg.role === 'system') {
+          systemParts.push(content);
+        } else if (msg.role === 'assistant' || msg.role === 'user') {
+          turns.push({ role: msg.role, content });
+        } else {
+          turns.push({ role: 'user', content });
+        }
+      }
+
+      const maxSystemChars = providerId === 'github' ? 14000 : 48000;
+      let mergedSystem = systemParts.join('\n\n').trim();
+      let trimmed = false;
+      if (mergedSystem.length > maxSystemChars) {
+        const head = mergedSystem.slice(0, Math.floor(maxSystemChars * 0.55));
+        const tail = mergedSystem.slice(-Math.floor(maxSystemChars * 0.35));
+        mergedSystem = `${head}\n\n[...system prompt trimmed to fit ${providerId} context cap...]\n\n${tail}`;
+        trimmed = true;
+      }
+
+      const normalized: Array<{ role: string; content: string }> = [];
+      if (mergedSystem) normalized.push({ role: 'system', content: mergedSystem });
+
+      // Keep the latest conversation turns cleanly
+      const maxTurnsChars = providerId === 'github' ? 12000 : 60000;
+      let turnChars = 0;
+      const keptTurns: Array<{ role: string; content: string }> = [];
+      for (let i = turns.length - 1; i >= 0; i--) {
+        const len = turns[i].content.length;
+        if (keptTurns.length > 0 && turnChars + len > maxTurnsChars) {
+          trimmed = true;
+          break;
+        }
+        keptTurns.unshift(turns[i]);
+        turnChars += len;
+      }
+
+      if (keptTurns.length === 0) {
+        keptTurns.push({ role: 'user', content: 'Hello' });
+      }
+      return { messages: [...normalized, ...keptTurns], trimmed };
+    };
+
+    const capMaxTokensForProvider = (requested: number, providerId: string): number => {
+      const safeReq = Number.isFinite(requested) && requested > 0 ? Math.round(requested) : 1024;
+      if (providerId === 'github') return Math.min(safeReq, 4096);
+      if (providerId === 'nvidia') return Math.min(safeReq, 8192);
+      if (providerId === 'openrouter') return Math.min(safeReq, 8192);
+      return Math.min(safeReq, 8192);
+    };
+
+    if (method === 'POST' && pathname === '/api/freellm/selected-models') {
+      const body = (await readJsonBody(req)) as { slots?: SelectedModelSlot[] };
+      const validProv = new Set(['nvidia', 'github', 'openrouter', 'colab', 'kaggle']);
+      const incoming = Array.isArray(body.slots)
+        ? body.slots.filter(
+            (s) => s && validProv.has(s.providerId) && typeof s.modelId === 'string' && s.modelId.trim()
+          )
+        : [];
+      const deduped: SelectedModelSlot[] = [];
+      for (const s of incoming) {
+        if (!deduped.some((d) => d.providerId === s.providerId && d.modelId === s.modelId)) {
+          deduped.push({ providerId: s.providerId, modelId: s.modelId.trim() });
+        }
+      }
+      if (deduped.length < 3) {
+        const fill = getRankedRouteCandidates();
+        for (const m of fill) {
+          if (deduped.length >= 3) break;
+          if (!deduped.some((d) => d.providerId === m.providerId && d.modelId === m.modelId)) {
+            deduped.push({ providerId: m.providerId, modelId: m.modelId });
+          }
+        }
+      }
+      if (deduped.length > 0) {
+        selectedModelSlots = deduped;
+        activeRouting.primaryProvider = deduped[0].providerId;
+        activeRouting.primaryModel = deduped[0].modelId;
+        activeRouting.updatedAt = new Date().toISOString();
+        saveFreeLlmStore();
+      }
+      sendJson(
+        res,
+        200,
+        {
+          ok: true,
+          selectedSlots: selectedModelSlots,
+          activePrimary: {
+            providerId: activeRouting.primaryProvider,
+            modelId: activeRouting.primaryModel,
+          },
+        },
+        { 'Cache-Control': 'no-store, no-cache, must-revalidate' }
+      );
+      return;
+    }
+
     if (method === 'GET' && pathname === '/api/freellm/state') {
       loadFreeLlmStore(true);
       const openclawSecretConfigured = Boolean((process.env.OPENCLAW_GATEWAY_SECRET || '').trim());
@@ -2559,12 +2744,33 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
       const nvidiaConfigured = selectActiveProviderKey('nvidia').configured;
 
       const rankedModels = getRankedRouteCandidates();
+      const effectiveSlots = getEffectiveSelectedSlots(rankedModels);
+      const slotByKey = new Map(effectiveSlots.map((s, idx) => [`${s.providerId}::${s.modelId}`, idx]));
+
       const modelsWithMeta = rankedModels.map((m) => ({
         ...m,
         verified: m.configured && m.cooldownRemainingSec === 0,
+        slotIndex: slotByKey.get(`${m.providerId}::${m.modelId}`) ?? null,
         isPrimary:
-          m.providerId === activeRouting.primaryProvider && m.modelId === activeRouting.primaryModel,
+          effectiveSlots[0]?.providerId === m.providerId && effectiveSlots[0]?.modelId === m.modelId,
       }));
+      const selectedSlots = effectiveSlots.map((s, idx) => {
+        const match = modelsWithMeta.find((m) => m.providerId === s.providerId && m.modelId === s.modelId);
+        const claudeMeta = CLAUDE_SLOT_ALIASES[idx];
+        return {
+          slotIndex: idx,
+          roleLabel: claudeMeta ? claudeMeta.roleLabel : `Slot ${idx + 1} · Backup ${idx + 1}`,
+          claudeAlias: claudeMeta ? claudeMeta.id : `auto:slot-${idx + 1}`,
+          altClaudeAlias: claudeMeta ? claudeMeta.altId : null,
+          providerId: s.providerId,
+          modelId: s.modelId,
+          label: match?.label || s.modelId,
+          verified: match?.verified ?? false,
+          configured: match?.configured ?? false,
+          cooldownRemainingSec: match?.cooldownRemainingSec ?? 0,
+          avgLatencyMs: match?.avgLatencyMs ?? 0,
+        };
+      });
       const mediaModels = MEDIA_MODELS.map((m) => ({
         ...m,
         configured: m.providerId === 'nvidia' ? nvidiaConfigured : true,
@@ -2579,10 +2785,20 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
         {
           openclawSecretConfigured,
           authRequired,
-          activePrimary: {
+          activePrimary: effectiveSlots[0] || {
             providerId: activeRouting.primaryProvider,
             modelId: activeRouting.primaryModel,
           },
+          selectedSlots,
+          claudeModels: CLAUDE_SLOT_ALIASES.map((meta, idx) => ({
+            id: meta.id,
+            altId: meta.altId,
+            displayName: meta.displayName,
+            roleLabel: meta.roleLabel,
+            targetProvider: selectedSlots[idx]?.providerId || activeRouting.primaryProvider,
+            targetModel: selectedSlots[idx]?.modelId || activeRouting.primaryModel,
+            verified: selectedSlots[idx]?.verified ?? false,
+          })),
           models: modelsWithMeta,
           mediaModels,
           activeCooldowns,
@@ -4091,15 +4307,33 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
         return;
       }
       const ranked = getRankedRouteCandidates();
+      const effectiveSlots = getEffectiveSelectedSlots(ranked);
       const nvidiaConfigured = selectActiveProviderKey('nvidia').configured;
       const nowUnix = Math.floor(Date.now() / 1000);
+      const claudeObjects = CLAUDE_SLOT_ALIASES.map((meta, idx) => {
+        const slot = effectiveSlots[idx] || effectiveSlots[0];
+        return {
+          id: meta.id,
+          object: 'model',
+          created: nowUnix,
+          owned_by: 'anthropic-compat',
+          display_name: `${meta.displayName} → ${slot?.modelId || activeRouting.primaryModel}`,
+          category: 'chat',
+          metadata: {
+            role: meta.roleLabel,
+            alt_id: meta.altId,
+            target_provider: slot?.providerId || activeRouting.primaryProvider,
+            target_model: slot?.modelId || activeRouting.primaryModel,
+          },
+        };
+      });
       const autoAlias = {
         id: 'auto',
         object: 'model',
         created: nowUnix,
         owned_by: 'clawmesh-failover',
         category: 'chat',
-        description: `Routes to ${activeRouting.primaryProvider}/${activeRouting.primaryModel} and auto-switches on failure.`,
+        description: `Routes across ${effectiveSlots.map((s) => `${s.providerId}/${s.modelId}`).join(' → ')} with automatic failover.`,
       };
       const chatObjects = ranked.map((m) => ({
         id: m.modelId,
@@ -4133,8 +4367,11 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
       sendJson(res, 200, {
         object: 'list',
         auth_required: Boolean((process.env.OPENCLAW_GATEWAY_SECRET || '').trim() || (process.env.FREELLM_API_TOKEN || '').trim()),
-        primary_model: `${activeRouting.primaryProvider}/${activeRouting.primaryModel}`,
-        data: [autoAlias, ...chatObjects, ...mediaObjects],
+        primary_model: effectiveSlots[0]
+          ? `${effectiveSlots[0].providerId}/${effectiveSlots[0].modelId}`
+          : `${activeRouting.primaryProvider}/${activeRouting.primaryModel}`,
+        selected_slots: effectiveSlots,
+        data: [...claudeObjects, autoAlias, ...chatObjects, ...mediaObjects],
       });
       return;
     }
@@ -4148,50 +4385,75 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
       sourcePath: string;
       tokenLabel: string;
     }) => {
-      const { strategy, isVirtualAlias } = resolveStrategyFromAlias(params.requestedModel);
+      const { isVirtualAlias } = resolveStrategyFromAlias(params.requestedModel);
       const ranked = getRankedRouteCandidates();
+      const effectiveSlots = getEffectiveSelectedSlots(ranked);
       const activeCooldownSkipped = ranked.filter((m) => m.cooldownRemainingSec > 0).length;
+      const reqLower = (params.requestedModel || '').trim().toLowerCase();
 
       // Check if requestedModel matches a custom fallback chain
-      const matchedChain = customFallbackChains.find(
-        (c) => c.id === (params.requestedModel || '').trim().toLowerCase()
-      );
+      const matchedChain = customFallbackChains.find((c) => c.id === reqLower);
 
-      // Build simple deterministic failover queue:
-      // explicit requested model (if healthy) -> selected primary -> remaining healthy models in order
+      // Map Claude Code / Claude Desktop aliases cleanly onto our 3 live slots
+      const isClaudeAlias =
+        reqLower.includes('claude') || reqLower.startsWith('anthropic/');
+      let preferredSlotStart = 0;
+      if (reqLower.includes('sonnet')) preferredSlotStart = 1;
+      else if (reqLower.includes('haiku')) preferredSlotStart = 2;
+
+      // Build deterministic failover queue:
+      // custom chain OR exact requested model OR Claude slot order -> Slot 1..3+ -> remaining healthy models
       let queue: RankedRouteCandidate[] = [];
+      const pushCandidate = (c?: RankedRouteCandidate) => {
+        if (!c || c.cooldownRemainingSec > 0) return;
+        if (!queue.some((q) => q.providerId === c.providerId && q.modelId === c.modelId)) {
+          queue.push(c);
+        }
+      };
+
       if (matchedChain) {
         for (const chainModelId of matchedChain.models) {
-          const found = ranked.find(
-            (m) =>
-              (m.modelId === chainModelId || `${m.providerId}/${m.modelId}` === chainModelId) &&
-              m.cooldownRemainingSec === 0
+          pushCandidate(
+            ranked.find(
+              (m) => m.modelId === chainModelId || `${m.providerId}/${m.modelId}` === chainModelId
+            )
           );
-          if (found && !queue.some((q) => q.providerId === found.providerId && q.modelId === found.modelId)) {
-            queue.push(found);
-          }
         }
-      } else if (!isVirtualAlias && params.requestedModel) {
-        const exact = ranked.find(
-          (m) =>
-            m.modelId === params.requestedModel ||
-            `${m.providerId}/${m.modelId}` === params.requestedModel
+      } else if (!isVirtualAlias && !isClaudeAlias && params.requestedModel) {
+        pushCandidate(
+          ranked.find(
+            (m) =>
+              m.modelId === params.requestedModel ||
+              `${m.providerId}/${m.modelId}` === params.requestedModel
+          )
         );
-        if (exact && exact.cooldownRemainingSec === 0) {
-          queue.push(exact);
+      }
+
+      // Queue preferred Claude slot first (if Sonnet->Slot 2, Haiku->Slot 3, Opus/Fable/Default->Slot 1)
+      if (effectiveSlots.length > 0) {
+        const orderedSlots = [
+          ...effectiveSlots.slice(preferredSlotStart),
+          ...effectiveSlots.slice(0, preferredSlotStart),
+        ];
+        for (const slot of orderedSlots) {
+          pushCandidate(
+            ranked.find((m) => m.providerId === slot.providerId && m.modelId === slot.modelId)
+          );
         }
       }
+
       for (const candidate of ranked) {
-        if (
-          candidate.cooldownRemainingSec === 0 &&
-          !queue.some((q) => q.providerId === candidate.providerId && q.modelId === candidate.modelId)
-        ) {
-          queue.push(candidate);
-        }
+        pushCandidate(candidate);
       }
       if (queue.length === 0) {
         queue = ranked.slice(0, 6);
       }
+
+      const routeLabel = isClaudeAlias
+        ? `claude-slot-${preferredSlotStart + 1}`
+        : matchedChain
+        ? `chain:${matchedChain.id}`
+        : 'failover';
 
       const attemptsByProvider = new Map<string, number>();
       const errors: Array<{ provider: string; model: string; reason: string; status?: number }> = [];
@@ -4238,6 +4500,9 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
               }
             }
 
+            const prepared = normalizeMessagesForProvider(params.messages, candidate.providerId);
+            const cappedMaxTokens = capMaxTokensForProvider(params.maxTokens, candidate.providerId);
+
             const { res: upstream } = await timedFetch(
               t.endpoint,
               {
@@ -4245,8 +4510,8 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
                 headers,
                 body: JSON.stringify({
                   model: modelToUse,
-                  messages: params.messages,
-                  max_tokens: params.maxTokens,
+                  messages: prepared.messages,
+                  max_tokens: cappedMaxTokens,
                   temperature: params.temperature,
                   stream: false,
                 }),
@@ -4313,18 +4578,25 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
                 status: 200,
                 recoveredByFallback: recovered,
                 fallbackReason: recovered
-                  ? `Smart router (${matchedChain ? `chain:${matchedChain.id}` : strategy}) failed over after ${errors.length} skipped/failed route(s)`
+                  ? `Failover (${routeLabel}) succeeded after ${errors.length} failed route(s)`
+                  : prepared.trimmed
+                  ? `System prompt trimmed safely to fit ${candidate.providerId} context limit`
                   : activeCooldownSkipped > 0
                   ? `Bypassed ${activeCooldownSkipped} cooling-down model(s)`
                   : undefined,
                 nodeLabel: t.nodeLabel,
                 endpoint: t.endpoint,
                 requestPayload: {
-                  model: params.requestedModel || strategy,
-                  strategy,
+                  model: params.requestedModel || candidate.modelId,
+                  route: routeLabel,
                   token: params.tokenLabel,
-                  messages: params.messages,
-                  max_tokens: params.maxTokens,
+                  max_tokens: cappedMaxTokens,
+                  original_max_tokens: params.maxTokens,
+                  prompt_trimmed: prepared.trimmed,
+                  messages: prepared.messages.map((m) => ({
+                    role: m.role,
+                    content: m.content.length > 4000 ? `${m.content.slice(0, 4000)}... [truncated in log]` : m.content,
+                  })),
                 },
                 responsePreview: JSON.stringify(data).slice(0, 300),
                 responsePayload: data,
@@ -4337,7 +4609,7 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
                 finishReason: choices[0]?.finish_reason || 'stop',
                 promptTokens,
                 completionTokens,
-                strategy: matchedChain ? `chain:${matchedChain.id}` : strategy,
+                strategy: routeLabel,
                 providerId: candidate.providerId,
                 modelId: modelToUse,
                 nodeLabel: t.nodeLabel,
@@ -4425,18 +4697,21 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
         latencyMs: 0,
         status: 502,
         recoveredByFallback: false,
-        fallbackReason: `All routes failed under strategy=${strategy}`,
+        fallbackReason: `All routes failed under ${routeLabel}`,
         requestPayload: {
-          model: params.requestedModel || strategy,
-          strategy,
+          model: params.requestedModel || activeRouting.primaryModel,
+          route: routeLabel,
           token: params.tokenLabel,
-          messages: params.messages,
+          messages: params.messages.map((m) => ({
+            role: m.role,
+            content: m.content.length > 2000 ? `${m.content.slice(0, 2000)}... [truncated in log]` : m.content,
+          })),
         },
         responsePreview: '502 Bad Gateway: All configured FreeLLM providers failed or are unconfigured.',
         responsePayload: {
           error: {
             message: 'All configured FreeLLM providers failed or are unconfigured.',
-            strategy,
+            route: routeLabel,
             attempts: errors,
           },
         },
@@ -4444,13 +4719,13 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
 
       return {
         ok: false as const,
-        strategy: matchedChain ? `chain:${matchedChain.id}` : strategy,
+        strategy: routeLabel,
         cooldownSkipped: activeCooldownSkipped,
         errors,
       };
     };
 
-    // Anthropic-compatible /v1/messages endpoint (works with Claude Code & Anthropic SDKs)
+    // Anthropic-compatible /v1/messages endpoint (works with Claude Code, Claude Desktop & Anthropic SDKs)
     if (method === 'POST' && pathname === '/api/openclaw/v1/messages') {
       const body = (await readJsonBody(req)) as {
         model?: string;
@@ -4458,6 +4733,7 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
         messages?: Array<{ role: string; content: string | Array<{ type?: string; text?: string }> }>;
         max_tokens?: number;
         temperature?: number;
+        stream?: boolean;
       };
       const auth = verifyGatewayRequestAuth(req);
       if (!auth.ok) {
@@ -4514,33 +4790,82 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
       });
 
       if (result.ok) {
+        const messageId = `msg_${Date.now().toString(36)}`;
+        const stopReason = result.finishReason === 'length' ? 'max_tokens' : 'end_turn';
+        const responseHeaders = {
+          'X-Routed-Via': result.routedVia,
+          'X-OpenClaw-Provider': result.providerId,
+          'X-OpenClaw-Node': result.nodeLabel,
+          'X-OpenClaw-Model': result.modelId,
+          'X-FreeLLM-Route-Score': String(result.compositeScore),
+          'X-FreeLLM-Key-Slot': result.keySlotLabel,
+          'X-FreeLLM-Cooldown-Skipped': String(result.cooldownSkipped),
+          'X-FreeLLM-Latency-Ms': String(result.latencyMs),
+        };
+
+        // Support Anthropic SSE streaming for Claude Desktop & Claude Code clients
+        if (body.stream === true) {
+          res.writeHead(200, {
+            'Content-Type': 'text/event-stream; charset=utf-8',
+            'Cache-Control': 'no-cache, no-transform',
+            Connection: 'keep-alive',
+            'X-Accel-Buffering': 'no',
+            ...responseHeaders,
+          });
+          const sendEvent = (event: string, payload: Record<string, unknown>) => {
+            res.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`);
+          };
+          sendEvent('message_start', {
+            type: 'message_start',
+            message: {
+              id: messageId,
+              type: 'message',
+              role: 'assistant',
+              model: body.model || result.routedVia,
+              content: [],
+              stop_reason: null,
+              stop_sequence: null,
+              usage: { input_tokens: result.promptTokens, output_tokens: 0 },
+            },
+          });
+          sendEvent('content_block_start', {
+            type: 'content_block_start',
+            index: 0,
+            content_block: { type: 'text', text: '' },
+          });
+          sendEvent('content_block_delta', {
+            type: 'content_block_delta',
+            index: 0,
+            delta: { type: 'text_delta', text: result.assistantText },
+          });
+          sendEvent('content_block_stop', { type: 'content_block_stop', index: 0 });
+          sendEvent('message_delta', {
+            type: 'message_delta',
+            delta: { stop_reason: stopReason, stop_sequence: null },
+            usage: { output_tokens: result.completionTokens },
+          });
+          sendEvent('message_stop', { type: 'message_stop' });
+          res.end();
+          return;
+        }
+
         sendJson(
           res,
           200,
           {
-            id: `msg_${Date.now().toString(36)}`,
+            id: messageId,
             type: 'message',
             role: 'assistant',
             content: [{ type: 'text', text: result.assistantText }],
-            model: result.routedVia,
-            stop_reason: result.finishReason === 'length' ? 'max_tokens' : 'end_turn',
+            model: body.model || result.routedVia,
+            stop_reason: stopReason,
             stop_sequence: null,
             usage: {
               input_tokens: result.promptTokens,
               output_tokens: result.completionTokens,
             },
           },
-          {
-            'X-Routed-Via': result.routedVia,
-            'X-OpenClaw-Provider': result.providerId,
-            'X-OpenClaw-Node': result.nodeLabel,
-            'X-OpenClaw-Model': result.modelId,
-            'X-FreeLLM-Strategy': result.strategy,
-            'X-FreeLLM-Route-Score': String(result.compositeScore),
-            'X-FreeLLM-Key-Slot': result.keySlotLabel,
-            'X-FreeLLM-Cooldown-Skipped': String(result.cooldownSkipped),
-            'X-FreeLLM-Latency-Ms': String(result.latencyMs),
-          }
+          responseHeaders
         );
         return;
       }

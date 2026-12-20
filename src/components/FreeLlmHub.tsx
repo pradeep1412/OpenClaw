@@ -12,11 +12,13 @@ import {
   Image as ImageIcon,
   Layers,
   Play,
+  Plus,
   RefreshCw,
   Search,
   ShieldAlert,
   ShieldCheck,
   Terminal,
+  Trash2,
   Zap,
 } from 'lucide-react';
 import type { InferenceProviderId } from '../data/platforms';
@@ -39,7 +41,22 @@ export interface GatewayChatModel {
   configured: boolean;
   available: boolean;
   verified: boolean;
+  slotIndex: number | null;
   isPrimary: boolean;
+}
+
+export interface GatewaySelectedSlot {
+  slotIndex: number;
+  roleLabel: string;
+  claudeAlias: string;
+  altClaudeAlias: string | null;
+  providerId: InferenceProviderId;
+  modelId: string;
+  label: string;
+  verified: boolean;
+  configured: boolean;
+  cooldownRemainingSec: number;
+  avgLatencyMs: number;
 }
 
 export interface GatewayMediaModel {
@@ -79,6 +96,7 @@ interface GatewayStateResponse {
     providerId: InferenceProviderId;
     modelId: string;
   };
+  selectedSlots: GatewaySelectedSlot[];
   models: GatewayChatModel[];
   mediaModels: GatewayMediaModel[];
   recentTraces: GatewayRouteTrace[];
@@ -204,25 +222,91 @@ export function FreeLlmHub({
     return () => window.clearInterval(id);
   }, [loadState]);
 
-  const handleSelectChatModel = async (m: GatewayChatModel) => {
-    setBusyAction(`select:${m.providerId}/${m.modelId}`);
-    onSelectModel(m.providerId, m.modelId);
+  const saveSlots = async (nextSlots: Array<{ providerId: InferenceProviderId; modelId: string }>) => {
+    if (nextSlots.length < 3) {
+      notify('Keep at least 3 models selected for live Claude Code failover.');
+      return;
+    }
+    setBusyAction('save-slots');
     try {
-      await fetch('/api/routing', {
+      const res = await fetch('/api/freellm/selected-models', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          primaryProvider: m.providerId,
-          primaryModel: m.modelId,
-        }),
+        body: JSON.stringify({ slots: nextSlots }),
       });
-      notify(`Primary model set to ${m.providerId}/${m.modelId}`);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (nextSlots[0]) {
+        onSelectModel(nextSlots[0].providerId, nextSlots[0].modelId);
+      }
+      notify(`Saved ${nextSlots.length} live model slots (Primary: ${nextSlots[0]?.modelId}).`);
       await loadState(true);
     } catch {
-      notify('Selected locally; server sync will retry shortly.');
+      notify('Could not save model slots.');
     } finally {
       setBusyAction(null);
     }
+  };
+
+  const handleAssignSlot = async (slotIdx: number, providerId: InferenceProviderId, modelId: string) => {
+    const current = (data?.selectedSlots || []).map((s) => ({
+      providerId: s.providerId,
+      modelId: s.modelId,
+    }));
+    while (current.length <= slotIdx) {
+      const fill = (data?.models || []).find(
+        (m) => !current.some((c) => c.providerId === m.providerId && c.modelId === m.modelId)
+      );
+      if (!fill) break;
+      current.push({ providerId: fill.providerId, modelId: fill.modelId });
+    }
+    // If model already occupies another slot, swap cleanly so slots stay distinct
+    const existingIdx = current.findIndex(
+      (s) => s.providerId === providerId && s.modelId === modelId
+    );
+    if (existingIdx !== -1 && existingIdx !== slotIdx && current[slotIdx]) {
+      const tmp = current[slotIdx];
+      current[slotIdx] = { providerId, modelId };
+      current[existingIdx] = tmp;
+    } else {
+      current[slotIdx] = { providerId, modelId };
+    }
+    await saveSlots(current);
+  };
+
+  const handleAddSlot = async () => {
+    const current = (data?.selectedSlots || []).map((s) => ({
+      providerId: s.providerId,
+      modelId: s.modelId,
+    }));
+    const candidate =
+      (data?.models || []).find(
+        (m) => m.verified && !current.some((c) => c.providerId === m.providerId && c.modelId === m.modelId)
+      ) ||
+      (data?.models || []).find(
+        (m) => !current.some((c) => c.providerId === m.providerId && c.modelId === m.modelId)
+      );
+    if (!candidate) {
+      notify('All available models are already assigned to slots.');
+      return;
+    }
+    await saveSlots([...current, { providerId: candidate.providerId, modelId: candidate.modelId }]);
+  };
+
+  const handleRemoveSlot = async (slotIdx: number) => {
+    const current = (data?.selectedSlots || []).map((s) => ({
+      providerId: s.providerId,
+      modelId: s.modelId,
+    }));
+    if (current.length <= 3) {
+      notify('Minimum 3 live model slots are required.');
+      return;
+    }
+    current.splice(slotIdx, 1);
+    await saveSlots(current);
+  };
+
+  const handleSelectChatModel = async (m: GatewayChatModel) => {
+    await handleAssignSlot(0, m.providerId, m.modelId);
   };
 
   const handleSimulate429 = async (m: GatewayChatModel) => {
@@ -388,6 +472,9 @@ export function FreeLlmHub({
       code: `unset ANTHROPIC_API_KEY
 export ANTHROPIC_BASE_URL="${origin}"
 export ANTHROPIC_AUTH_TOKEN="$OPENCLAW_GATEWAY_SECRET"
+export ANTHROPIC_DEFAULT_OPUS_MODEL="anthropic/claude-fable-5.2"
+export ANTHROPIC_DEFAULT_SONNET_MODEL="claude-sonnet-4-5"
+export ANTHROPIC_DEFAULT_HAIKU_MODEL="claude-haiku-4-5"
 claude`,
     },
     openai: {
@@ -540,21 +627,143 @@ export OPENAI_API_KEY="$OPENCLAW_GATEWAY_SECRET"
         </div>
       </div>
 
+      {/* Live Claude Code 3-Model Failover Slots */}
+      <section className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <h2 className="text-sm font-semibold text-slate-900">
+              Live Claude Code Model Slots (Min 3)
+            </h2>
+            <p className="text-xs text-slate-500">
+              Pick at least 3 models in failover order. Claude Desktop & Claude Code aliases (<span className="font-mono">claude-fable-5.2</span>, <span className="font-mono">claude-sonnet-4-5</span>, <span className="font-mono">claude-haiku-4-5</span>) map directly to these slots.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => void handleAddSlot()}
+            disabled={busyAction === 'save-slots'}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 bg-white text-slate-800 hover:bg-slate-50 cursor-pointer disabled:opacity-60 shrink-0 self-start sm:self-auto"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            Add Backup Slot
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+          {(data?.selectedSlots || []).map((slot) => (
+            <div
+              key={`${slot.slotIndex}-${slot.claudeAlias}`}
+              className="border border-slate-200 rounded-xl p-3.5 bg-slate-50/70 space-y-2.5"
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5">
+                    <span className="inline-flex items-center justify-center w-5 h-5 rounded-md bg-slate-900 text-white text-[11px] font-bold font-mono shrink-0">
+                      {slot.slotIndex + 1}
+                    </span>
+                    <span className="text-xs font-semibold text-slate-900 truncate">
+                      {slot.roleLabel}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1 mt-1">
+                    <span className="font-mono text-[10px] text-slate-500 truncate">
+                      {slot.claudeAlias}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void copyText(`alias-${slot.slotIndex}`, slot.claudeAlias)}
+                      className="text-slate-400 hover:text-slate-700 cursor-pointer shrink-0"
+                      title="Copy Claude alias"
+                    >
+                      {copiedKey === `alias-${slot.slotIndex}` ? (
+                        <Check className="w-3 h-3 text-emerald-600" />
+                      ) : (
+                        <Copy className="w-3 h-3" />
+                      )}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {slot.cooldownRemainingSec > 0 ? (
+                    <span className="px-1.5 py-0.5 text-[10px] font-medium rounded bg-amber-50 text-amber-800 border border-amber-200 font-mono">
+                      {slot.cooldownRemainingSec}s
+                    </span>
+                  ) : slot.verified ? (
+                    <span className="px-1.5 py-0.5 text-[10px] font-medium rounded bg-emerald-50 text-emerald-800 border border-emerald-200">
+                      Live
+                    </span>
+                  ) : (
+                    <span className="px-1.5 py-0.5 text-[10px] font-medium rounded bg-slate-100 text-slate-600 border border-slate-200">
+                      Missing Key
+                    </span>
+                  )}
+                  {(data?.selectedSlots.length || 0) > 3 && slot.slotIndex >= 3 && (
+                    <button
+                      type="button"
+                      onClick={() => void handleRemoveSlot(slot.slotIndex)}
+                      disabled={busyAction === 'save-slots'}
+                      className="p-1 text-slate-400 hover:text-red-600 cursor-pointer"
+                      title="Remove slot"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <select
+                value={`${slot.providerId}::${slot.modelId}`}
+                disabled={busyAction === 'save-slots'}
+                onChange={(e) => {
+                  const [prov, ...rest] = e.target.value.split('::');
+                  const modelId = rest.join('::');
+                  if (prov && modelId) {
+                    void handleAssignSlot(slot.slotIndex, prov as InferenceProviderId, modelId);
+                  }
+                }}
+                className="w-full px-2.5 py-2 text-xs rounded-lg border border-slate-300 bg-white text-slate-900 font-mono focus:outline-none focus:ring-2 focus:ring-slate-900/10 focus:border-slate-500 disabled:opacity-60"
+              >
+                <optgroup label="Verified & Ready">
+                  {(data?.models || [])
+                    .filter((m) => m.configured)
+                    .map((m) => (
+                      <option key={`${m.providerId}::${m.modelId}`} value={`${m.providerId}::${m.modelId}`}>
+                        {m.providerId}/{m.modelId} {m.avgLatencyMs ? `(${m.avgLatencyMs}ms)` : ''}
+                      </option>
+                    ))}
+                </optgroup>
+                {(data?.models || []).some((m) => !m.configured) && (
+                  <optgroup label="Unconfigured (Env Missing)">
+                    {(data?.models || [])
+                      .filter((m) => !m.configured)
+                      .map((m) => (
+                        <option key={`${m.providerId}::${m.modelId}`} value={`${m.providerId}::${m.modelId}`}>
+                          {m.providerId}/{m.modelId} (key missing)
+                        </option>
+                      ))}
+                  </optgroup>
+                )}
+              </select>
+
+              <div className="flex items-center justify-between text-[11px] text-slate-500">
+                <span className="truncate">{slot.label}</span>
+                <span className="font-mono tabular-nums shrink-0 ml-2">
+                  {slot.avgLatencyMs ? `${slot.avgLatencyMs}ms` : '—'}
+                </span>
+              </div>
+            </div>
+          ))}
+        </div>
+      </section>
+
       {/* Auth Info Strip */}
-      <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div className="flex items-start gap-3">
-          <div className="p-2 rounded-lg bg-slate-100 text-slate-700 shrink-0">
-            <ShieldCheck className="w-4 h-4" />
-          </div>
-          <div className="space-y-0.5 text-xs">
-            <p className="font-semibold text-slate-900">
-              Single Env-Var Authentication (No Token Creation Needed)
-            </p>
-            <p className="text-slate-600">
-              Set <span className="font-mono bg-slate-100 px-1.5 py-0.5 rounded text-slate-900">OPENCLAW_GATEWAY_SECRET</span> in Vercel Environment Variables and pass it via{' '}
-              <span className="font-mono">Authorization: Bearer &lt;secret&gt;</span> or <span className="font-mono">x-api-key</span>. All serverless instances verify it statelessly.
-            </p>
-          </div>
+      <div className="bg-white border border-slate-200 rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+        <div className="flex items-center gap-2.5">
+          <ShieldCheck className="w-4 h-4 text-slate-700 shrink-0" />
+          <p className="text-slate-600">
+            Auth uses <span className="font-mono bg-slate-100 px-1.5 py-0.5 rounded text-slate-900">OPENCLAW_GATEWAY_SECRET</span> from Vercel Environment Variables (no token creation needed). Max tokens and large system prompts are automatically normalized for free-tier providers.
+          </p>
         </div>
       </div>
 
@@ -650,18 +859,28 @@ export OPENAI_API_KEY="$OPENCLAW_GATEWAY_SECRET"
                 ) : (
                   filteredChatModels.map((m) => {
                     const isSelected =
-                      m.providerId === primaryProvider && m.modelId === primaryModel;
+                      m.slotIndex === 0 ||
+                      (m.providerId === primaryProvider && m.modelId === primaryModel);
+                    const assignedSlot = m.slotIndex !== null && m.slotIndex >= 0 ? m.slotIndex + 1 : null;
                     const busy =
+                      busyAction === 'save-slots' ||
                       busyAction === `select:${m.providerId}/${m.modelId}` ||
                       busyAction === `trip:${m.providerId}/${m.modelId}`;
 
                     return (
                       <tr
                         key={`${m.providerId}/${m.modelId}`}
-                        className={isSelected ? 'bg-slate-50/90' : 'hover:bg-slate-50/60'}
+                        className={assignedSlot ? 'bg-slate-50/90' : 'hover:bg-slate-50/60'}
                       >
                         <td className="px-5 py-3">
-                          <div className="font-medium text-slate-900">{m.label}</div>
+                          <div className="flex items-center gap-2">
+                            <span className="font-medium text-slate-900">{m.label}</span>
+                            {assignedSlot && (
+                              <span className="px-1.5 py-0.5 text-[10px] font-semibold font-mono rounded bg-slate-900 text-white">
+                                Slot {assignedSlot}
+                              </span>
+                            )}
+                          </div>
                           <div className="font-mono text-[11px] text-slate-500 flex items-center gap-1.5">
                             <span className="truncate max-w-xs">{m.modelId}</span>
                             <button
@@ -710,31 +929,45 @@ export OPENAI_API_KEY="$OPENCLAW_GATEWAY_SECRET"
                           {m.avgLatencyMs ? `${m.avgLatencyMs}ms` : '—'}
                         </td>
                         <td className="px-5 py-3 text-right whitespace-nowrap">
-                          <div className="inline-flex items-center gap-1.5">
+                          <div className="inline-flex items-center gap-1">
                             {m.configured && m.cooldownRemainingSec === 0 && (
                               <button
                                 type="button"
                                 onClick={() => void handleSimulate429(m)}
                                 disabled={busy}
-                                className="px-2 py-1 text-[11px] font-medium rounded-md border border-slate-200 text-slate-600 hover:bg-amber-50 hover:text-amber-800 hover:border-amber-200 cursor-pointer disabled:opacity-50"
+                                className="px-2 py-1 text-[11px] font-medium rounded-md border border-slate-200 text-slate-600 hover:bg-amber-50 hover:text-amber-800 hover:border-amber-200 cursor-pointer disabled:opacity-50 mr-1"
                                 title="Simulate HTTP 429 cooldown to verify failover"
                               >
-                                Trip 429
+                                429
                               </button>
                             )}
-                            {isSelected ? (
-                              <span className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded-md bg-slate-900 text-white">
-                                <Check className="w-3 h-3" />
-                                Active
-                              </span>
-                            ) : (
+                            {[0, 1, 2].map((idx) => {
+                              const activeSlot = m.slotIndex === idx;
+                              return (
+                                <button
+                                  key={idx}
+                                  type="button"
+                                  onClick={() => void handleAssignSlot(idx, m.providerId, m.modelId)}
+                                  disabled={busy || activeSlot}
+                                  className={`px-2 py-1 text-[11px] font-mono font-semibold rounded-md border transition-colors cursor-pointer disabled:cursor-default ${
+                                    activeSlot
+                                      ? 'bg-slate-900 text-white border-slate-900'
+                                      : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-900 hover:text-white hover:border-slate-900'
+                                  }`}
+                                  title={`Assign to Slot ${idx + 1}`}
+                                >
+                                  S{idx + 1}
+                                </button>
+                              );
+                            })}
+                            {!assignedSlot && isSelected && (
                               <button
                                 type="button"
                                 onClick={() => void handleSelectChatModel(m)}
                                 disabled={busy}
-                                className="px-2.5 py-1 text-[11px] font-medium rounded-md border border-slate-300 bg-white text-slate-800 hover:bg-slate-900 hover:text-white hover:border-slate-900 transition-colors cursor-pointer disabled:opacity-50"
+                                className="px-2 py-1 text-[11px] font-medium rounded-md bg-slate-900 text-white"
                               >
-                                Use
+                                Active
                               </button>
                             )}
                           </div>
