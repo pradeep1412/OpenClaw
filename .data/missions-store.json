@@ -1,3 +1,20 @@
 {
-  "agents": []
+  "agents": [],
+  "discordBridge": {
+    "botToken": "",
+    "defaultChannelId": "",
+    "defaultChannelName": "",
+    "defaultWebhookUrl": "",
+    "botUserId": "",
+    "botUsername": "",
+    "connected": false,
+    "gatewayStatus": "disconnected",
+    "gatewayError": null,
+    "messageContentWarning": false,
+    "lastInboundAt": null,
+    "lastMessageIdByChannel": {},
+    "processedDiscordMsgIds": [],
+    "availableChannels": [],
+    "recentChannelFeed": []
+  }
 }

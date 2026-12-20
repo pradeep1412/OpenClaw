@@ -2,7 +2,7 @@ import 'dotenv/config';
 import express, { type Request, type Response } from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { handleApiRequest, tickDueMissionAgents } from './api/index.ts';
+import { handleApiRequest, startDiscordGatewayLoop, tickDueMissionAgents } from './api/index.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -39,6 +39,9 @@ async function startServer() {
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }
+
+  // Start Discord Gateway WebSocket listener if a Bot Token is configured
+  startDiscordGatewayLoop();
 
   // Autonomous background worker for Mission Controller sub-agents
   setInterval(() => {

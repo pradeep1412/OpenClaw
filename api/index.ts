@@ -1156,8 +1156,10 @@ export interface MissionAgent {
   inputMode: MissionInputMode;
   status: MissionStatus;
   discordWebhookUrl: string;
+  discordChannelId: string;
   discordChannelLabel: string;
   discordMentionUserId: string;
+  discordMessageIds?: string[];
   pendingQuestion: {
     id: string;
     question: string;
@@ -1173,6 +1175,41 @@ export interface MissionAgent {
   updatedAt: string;
 }
 
+export interface DiscordChannelOption {
+  id: string;
+  name: string;
+  guildId: string;
+  guildName: string;
+}
+
+export interface DiscordFeedEntry {
+  id: string;
+  channelId: string;
+  author: string;
+  content: string;
+  timestamp: string;
+  routedAgentId?: string;
+  routedAgentName?: string;
+}
+
+interface DiscordBridgeStoreState {
+  botToken: string;
+  defaultChannelId: string;
+  defaultChannelName: string;
+  defaultWebhookUrl: string;
+  botUserId: string;
+  botUsername: string;
+  connected: boolean;
+  gatewayStatus: 'disconnected' | 'connecting' | 'connected' | 'error';
+  gatewayError: string | null;
+  messageContentWarning: boolean;
+  lastInboundAt: string | null;
+  lastMessageIdByChannel: Record<string, string>;
+  processedDiscordMsgIds: string[];
+  availableChannels: DiscordChannelOption[];
+  recentChannelFeed: DiscordFeedEntry[];
+}
+
 const MISSIONS_STORE_CANDIDATES = [
   path.join(process.cwd(), '.data', 'missions-store.json'),
   path.join('/tmp', 'missions-store.json'),
@@ -1181,6 +1218,56 @@ const MISSIONS_STORE_CANDIDATES = [
 const missionAgents: MissionAgent[] = [];
 const runningMissionIds = new Set<string>();
 let lastMissionsMtimeMs = 0;
+
+const discordBridge: DiscordBridgeStoreState = {
+  botToken: (process.env.DISCORD_BOT_TOKEN || '').trim(),
+  defaultChannelId: (process.env.DISCORD_CHANNEL_ID || '').trim(),
+  defaultChannelName: process.env.DISCORD_CHANNEL_ID ? '#discord-channel' : '',
+  defaultWebhookUrl: (process.env.DISCORD_WEBHOOK_URL || '').trim(),
+  botUserId: '',
+  botUsername: '',
+  connected: false,
+  gatewayStatus: 'disconnected',
+  gatewayError: null,
+  messageContentWarning: false,
+  lastInboundAt: null,
+  lastMessageIdByChannel: {},
+  processedDiscordMsgIds: [],
+  availableChannels: [],
+  recentChannelFeed: [],
+};
+
+const lastChannelPollAt = new Map<string, number>();
+
+function getActiveDiscordBotToken(): string {
+  return (discordBridge.botToken || process.env.DISCORD_BOT_TOKEN || '').trim();
+}
+
+function maskToken(token: string): string {
+  if (!token) return '';
+  if (token.length <= 10) return '***';
+  return `${token.slice(0, 6)}...${token.slice(-4)}`;
+}
+
+export function getPublicDiscordBridgeStatus() {
+  const token = getActiveDiscordBotToken();
+  return {
+    hasBotToken: Boolean(token),
+    tokenMasked: maskToken(token),
+    connected: Boolean(token && (discordBridge.connected || discordBridge.gatewayStatus === 'connected')),
+    botUserId: discordBridge.botUserId,
+    botUsername: discordBridge.botUsername,
+    defaultChannelId: (discordBridge.defaultChannelId || process.env.DISCORD_CHANNEL_ID || '').trim(),
+    defaultChannelName: discordBridge.defaultChannelName,
+    defaultWebhookUrl: (discordBridge.defaultWebhookUrl || process.env.DISCORD_WEBHOOK_URL || '').trim(),
+    gatewayStatus: discordBridge.gatewayStatus,
+    gatewayError: discordBridge.gatewayError,
+    messageContentWarning: discordBridge.messageContentWarning,
+    lastInboundAt: discordBridge.lastInboundAt,
+    availableChannels: discordBridge.availableChannels,
+    recentChannelFeed: discordBridge.recentChannelFeed.slice(-25),
+  };
+}
 
 function resolveWritableMissionsStorePath(): string {
   for (const candidate of MISSIONS_STORE_CANDIDATES) {
@@ -1200,7 +1287,18 @@ function saveMissionsStore() {
     const file = resolveWritableMissionsStorePath();
     writeFileSync(
       file,
-      JSON.stringify({ agents: missionAgents }, null, 2),
+      JSON.stringify(
+        {
+          agents: missionAgents,
+          discordBridge: {
+            ...discordBridge,
+            processedDiscordMsgIds: discordBridge.processedDiscordMsgIds.slice(-200),
+            recentChannelFeed: discordBridge.recentChannelFeed.slice(-40),
+          },
+        },
+        null,
+        2
+      ),
       'utf8'
     );
     try {
@@ -1221,9 +1319,51 @@ function loadMissionsStore(onlyIfChanged = false) {
       if (onlyIfChanged && mtimeMs <= lastMissionsMtimeMs) return;
       const parsed = JSON.parse(readFileSync(candidate, 'utf8')) as {
         agents?: MissionAgent[];
+        discordBridge?: Partial<DiscordBridgeStoreState>;
       };
       if (Array.isArray(parsed.agents)) {
-        missionAgents.splice(0, missionAgents.length, ...parsed.agents);
+        const normalized = parsed.agents.map((a) => ({
+          ...a,
+          discordChannelId: a.discordChannelId || '',
+          discordMessageIds: Array.isArray(a.discordMessageIds) ? a.discordMessageIds : [],
+        }));
+        missionAgents.splice(0, missionAgents.length, ...normalized);
+      }
+      if (parsed.discordBridge && typeof parsed.discordBridge === 'object') {
+        const db = parsed.discordBridge;
+        if (typeof db.botToken === 'string' && db.botToken.trim()) {
+          discordBridge.botToken = db.botToken.trim();
+        }
+        if (typeof db.defaultChannelId === 'string') {
+          discordBridge.defaultChannelId = db.defaultChannelId;
+        }
+        if (typeof db.defaultChannelName === 'string') {
+          discordBridge.defaultChannelName = db.defaultChannelName;
+        }
+        if (typeof db.defaultWebhookUrl === 'string') {
+          discordBridge.defaultWebhookUrl = db.defaultWebhookUrl;
+        }
+        if (typeof db.botUserId === 'string') discordBridge.botUserId = db.botUserId;
+        if (typeof db.botUsername === 'string') discordBridge.botUsername = db.botUsername;
+        if (typeof db.connected === 'boolean') discordBridge.connected = db.connected;
+        if (typeof db.messageContentWarning === 'boolean') {
+          discordBridge.messageContentWarning = db.messageContentWarning;
+        }
+        if (typeof db.lastInboundAt === 'string' || db.lastInboundAt === null) {
+          discordBridge.lastInboundAt = db.lastInboundAt;
+        }
+        if (db.lastMessageIdByChannel && typeof db.lastMessageIdByChannel === 'object') {
+          discordBridge.lastMessageIdByChannel = db.lastMessageIdByChannel;
+        }
+        if (Array.isArray(db.processedDiscordMsgIds)) {
+          discordBridge.processedDiscordMsgIds = db.processedDiscordMsgIds.slice(-200);
+        }
+        if (Array.isArray(db.availableChannels)) {
+          discordBridge.availableChannels = db.availableChannels;
+        }
+        if (Array.isArray(db.recentChannelFeed)) {
+          discordBridge.recentChannelFeed = db.recentChannelFeed.slice(-40);
+        }
       }
       lastMissionsMtimeMs = mtimeMs;
       return;
@@ -1249,6 +1389,43 @@ function appendMissionMessage(agent: MissionAgent, msg: Omit<MissionMessage, 'id
   return entry;
 }
 
+async function postPlainDiscordChannelMessage(
+  channelId: string,
+  text: string
+): Promise<{ ok: boolean; messageId?: string; error?: string }> {
+  const token = getActiveDiscordBotToken();
+  if (!token || !channelId) {
+    return { ok: false, error: 'Missing Discord bot token or channel ID' };
+  }
+  try {
+    const { res } = await timedFetch(
+      `https://discord.com/api/v10/channels/${channelId}/messages`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bot ${token}`,
+        },
+        body: JSON.stringify({
+          content: text.slice(0, 1950),
+        }),
+      },
+      7000
+    );
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      return { ok: false, error: `Discord Bot API HTTP ${res.status}: ${errText.slice(0, 120)}` };
+    }
+    const created = (await res.json()) as { id?: string };
+    if (created.id) {
+      discordBridge.lastMessageIdByChannel[channelId] = created.id;
+    }
+    return { ok: true, messageId: created.id };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Discord bot post failed' };
+  }
+}
+
 async function dispatchMissionToDiscord(
   agent: MissionAgent,
   params: {
@@ -1257,16 +1434,84 @@ async function dispatchMissionToDiscord(
     color?: number;
     fields?: Array<{ name: string; value: string; inline?: boolean }>;
     pingUser?: boolean;
+    plainText?: string;
   }
-): Promise<{ ok: boolean; error?: string }> {
-  const url = (agent.discordWebhookUrl || process.env.DISCORD_WEBHOOK_URL || '').trim();
-  if (!url || !url.startsWith('https://discord.com/api/webhooks/')) {
-    return { ok: false, error: 'No Discord webhook configured for this sub-agent' };
-  }
+): Promise<{ ok: boolean; transport?: 'bot' | 'webhook'; error?: string }> {
   const mention =
     params.pingUser && agent.discordMentionUserId.trim()
       ? `<@${agent.discordMentionUserId.replace(/[<@!>]/g, '').trim()}> `
       : '';
+
+  // Priority 1: Native Discord Bot Token + Channel ID (enables true two-way chat & reply tracking)
+  const botToken = getActiveDiscordBotToken();
+  const channelId = (
+    agent.discordChannelId ||
+    discordBridge.defaultChannelId ||
+    process.env.DISCORD_CHANNEL_ID ||
+    ''
+  ).trim();
+
+  if (botToken && channelId) {
+    try {
+      const contentLine = params.plainText
+        ? `${mention}${params.plainText}`
+        : mention
+        ? `${mention}**${agent.name}** needs your input — reply right here in this channel.`
+        : undefined;
+
+      const { res } = await timedFetch(
+        `https://discord.com/api/v10/channels/${channelId}/messages`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bot ${botToken}`,
+          },
+          body: JSON.stringify({
+            content: contentLine ? contentLine.slice(0, 1950) : undefined,
+            embeds: [
+              {
+                title: params.title,
+                description: params.description.slice(0, 3800),
+                color: params.color ?? 0x0f172a,
+                fields: params.fields,
+                footer: {
+                  text: `${agent.name} (${agent.id}) · Reply in this channel to answer`,
+                },
+                timestamp: new Date().toISOString(),
+              },
+            ],
+          }),
+        },
+        7000
+      );
+      if (res.ok) {
+        const posted = (await res.json()) as { id?: string };
+        if (posted.id) {
+          agent.discordMessageIds = [...(agent.discordMessageIds || []), posted.id].slice(-40);
+          discordBridge.lastMessageIdByChannel[channelId] = posted.id;
+          saveMissionsStore();
+        }
+        return { ok: true, transport: 'bot' };
+      }
+    } catch {
+      // Fall through to webhook if configured
+    }
+  }
+
+  // Priority 2: Discord Webhook URL fallback
+  const url = (
+    agent.discordWebhookUrl ||
+    discordBridge.defaultWebhookUrl ||
+    process.env.DISCORD_WEBHOOK_URL ||
+    ''
+  ).trim();
+  if (!url || !url.startsWith('https://discord.com/api/webhooks/')) {
+    return {
+      ok: false,
+      error: 'Connect a Discord Bot Token + Channel or configure a Discord Webhook URL.',
+    };
+  }
   try {
     const { res } = await timedFetch(
       url,
@@ -1292,9 +1537,517 @@ async function dispatchMissionToDiscord(
       },
       6000
     );
-    return { ok: res.ok, error: res.ok ? undefined : `Discord HTTP ${res.status}` };
+    return { ok: res.ok, transport: 'webhook', error: res.ok ? undefined : `Discord HTTP ${res.status}` };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : 'Discord dispatch failed' };
+  }
+}
+
+interface RawDiscordMessage {
+  id: string;
+  channel_id: string;
+  content?: string;
+  timestamp?: string;
+  author?: {
+    id?: string;
+    username?: string;
+    global_name?: string;
+    bot?: boolean;
+  };
+  message_reference?: {
+    message_id?: string;
+  };
+}
+
+async function handleInboundDiscordMessage(msg: RawDiscordMessage): Promise<{
+  handled: boolean;
+  routedAgentId?: string;
+  routedAgentName?: string;
+}> {
+  if (!msg || !msg.id || !msg.channel_id) return { handled: false };
+  if (msg.author?.bot) return { handled: false };
+  if (discordBridge.botUserId && msg.author?.id === discordBridge.botUserId) {
+    return { handled: false };
+  }
+
+  loadMissionsStore(true);
+  if (discordBridge.processedDiscordMsgIds.includes(msg.id)) {
+    return { handled: false };
+  }
+
+  discordBridge.processedDiscordMsgIds.push(msg.id);
+  if (discordBridge.processedDiscordMsgIds.length > 200) {
+    discordBridge.processedDiscordMsgIds = discordBridge.processedDiscordMsgIds.slice(-200);
+  }
+  discordBridge.lastMessageIdByChannel[msg.channel_id] = msg.id;
+  discordBridge.lastInboundAt = new Date().toISOString();
+
+  const rawContent = (msg.content || '').trim();
+  const senderName = msg.author?.global_name || msg.author?.username || 'Discord User';
+
+  if (!rawContent) {
+    discordBridge.messageContentWarning = true;
+    saveMissionsStore();
+    return { handled: false };
+  }
+
+  discordBridge.messageContentWarning = false;
+
+  const feedEntry: DiscordFeedEntry = {
+    id: msg.id,
+    channelId: msg.channel_id,
+    author: senderName,
+    content: rawContent.slice(0, 1000),
+    timestamp: msg.timestamp || new Date().toISOString(),
+  };
+
+  // Strip optional bot @mention prefix
+  const cleanedContent = discordBridge.botUserId
+    ? rawContent.replace(new RegExp(`<@!?${discordBridge.botUserId}>\\s*`, 'g'), '').trim()
+    : rawContent.replace(/^<@!?\d+>\s*/, '').trim();
+
+  // 1. Check if user wants to spawn a brand new sub-agent directly from Discord
+  const spawnMatch = cleanedContent.match(/^(?:!spawn|\/spawn|spawn:)\s+([\s\S]+)/i);
+  if (spawnMatch) {
+    const objective = spawnMatch[1].trim();
+    const nowIso = new Date().toISOString();
+    const channelMeta = discordBridge.availableChannels.find((c) => c.id === msg.channel_id);
+    const channelLabel = channelMeta ? `#${channelMeta.name}` : discordBridge.defaultChannelName || '#discord-channel';
+    const newAgent: MissionAgent = {
+      id: `ma-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+      name: objective.slice(0, 42) || `Discord Agent ${missionAgents.length + 1}`,
+      role: 'Discord-Spawned Sub-Agent',
+      objective,
+      providerId: activeRouting.primaryProvider as MissionAgent['providerId'],
+      modelId: activeRouting.primaryModel,
+      intervalSec: 30,
+      maxSteps: 8,
+      stepCount: 0,
+      inputMode: 'auto',
+      status: 'running',
+      discordWebhookUrl: discordBridge.defaultWebhookUrl || process.env.DISCORD_WEBHOOK_URL || '',
+      discordChannelId: msg.channel_id,
+      discordChannelLabel: channelLabel,
+      discordMentionUserId: msg.author?.id || '',
+      discordMessageIds: [],
+      pendingQuestion: null,
+      messages: [
+        {
+          id: `mm-init-${Date.now().toString(36)}`,
+          timestamp: nowIso,
+          sender: 'discord',
+          kind: 'input',
+          text: `${senderName} spawned this sub-agent from Discord: "${objective}"`,
+        },
+      ],
+      lastSummary: 'Spawned from Discord',
+      lastError: null,
+      lastRunAt: null,
+      nextRunAt: nowIso,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+    missionAgents.unshift(newAgent);
+    feedEntry.routedAgentId = newAgent.id;
+    feedEntry.routedAgentName = newAgent.name;
+    discordBridge.recentChannelFeed.push(feedEntry);
+    saveMissionsStore();
+
+    await postPlainDiscordChannelMessage(
+      msg.channel_id,
+      `🚀 Spawned sub-agent **${newAgent.name}** (\`${newAgent.id}\`) in Mission Control. Running step 1 now...`
+    );
+    void executeMissionStep(newAgent.id);
+    return { handled: true, routedAgentId: newAgent.id, routedAgentName: newAgent.name };
+  }
+
+  // 2. Find target sub-agent in Mission Control
+  let targetAgent: MissionAgent | undefined;
+  let messageForAgent = cleanedContent;
+
+  // 2a. Explicit "!reply <id-or-name> <text>"
+  const explicitReply = cleanedContent.match(/^(?:!reply|reply\s+to|@reply)\s+([^\s:]+)\s*:?\s+([\s\S]+)/i);
+  if (explicitReply) {
+    const query = explicitReply[1].trim().toLowerCase();
+    targetAgent =
+      missionAgents.find((a) => a.id.toLowerCase() === query) ||
+      missionAgents.find((a) => a.name.toLowerCase() === query) ||
+      missionAgents.find((a) => a.name.toLowerCase().includes(query));
+    messageForAgent = explicitReply[2].trim();
+  }
+
+  // 2b. Native Discord "Reply" to one of this sub-agent's messages
+  if (!targetAgent && msg.message_reference?.message_id) {
+    const refId = msg.message_reference.message_id;
+    targetAgent = missionAgents.find((a) => a.discordMessageIds?.includes(refId));
+  }
+
+  // 2c. Mentioning agent by name at start: "AgentName: hello"
+  if (!targetAgent) {
+    for (const a of missionAgents) {
+      const escaped = a.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const m = cleanedContent.match(new RegExp(`^@?${escaped}\\s*[:,]?\\s+([\\s\\S]+)`, 'i'));
+      if (m) {
+        targetAgent = a;
+        messageForAgent = m[1].trim();
+        break;
+      }
+    }
+  }
+
+  // 2d. Plain text in a linked Discord channel: pick waiting_input -> running -> paused in that channel
+  if (!targetAgent) {
+    const channelAgents = missionAgents.filter(
+      (a) =>
+        a.discordChannelId === msg.channel_id ||
+        (!a.discordChannelId && discordBridge.defaultChannelId === msg.channel_id)
+    );
+    targetAgent =
+      channelAgents.find((a) => a.status === 'waiting_input') ||
+      channelAgents.find((a) => a.status === 'running') ||
+      channelAgents.find((a) => a.status === 'paused') ||
+      missionAgents.find((a) => a.status === 'waiting_input') ||
+      missionAgents.find((a) => a.status === 'running');
+  }
+
+  if (targetAgent && messageForAgent) {
+    feedEntry.routedAgentId = targetAgent.id;
+    feedEntry.routedAgentName = targetAgent.name;
+    discordBridge.recentChannelFeed.push(feedEntry);
+    saveMissionsStore();
+
+    await replyToMissionAgent({
+      id: targetAgent.id,
+      message: messageForAgent,
+      source: 'discord',
+      senderName,
+      triggerNextStep: true,
+    });
+    return { handled: true, routedAgentId: targetAgent.id, routedAgentName: targetAgent.name };
+  }
+
+  // No sub-agent yet — still capture in live Discord channel feed so Mission Control shows incoming Discord text!
+  discordBridge.recentChannelFeed.push(feedEntry);
+  saveMissionsStore();
+  return { handled: true };
+}
+
+export async function syncDiscordChannelMessages(force = false): Promise<{
+  ok: boolean;
+  ingestedCount: number;
+  error?: string;
+}> {
+  loadMissionsStore(true);
+  const token = getActiveDiscordBotToken();
+  if (!token) {
+    return { ok: false, ingestedCount: 0, error: 'No Discord Bot Token connected.' };
+  }
+
+  const channelIds = Array.from(
+    new Set(
+      [
+        discordBridge.defaultChannelId,
+        process.env.DISCORD_CHANNEL_ID || '',
+        ...missionAgents.map((a) => a.discordChannelId || ''),
+      ]
+        .map((s) => s.trim())
+        .filter(Boolean)
+    )
+  );
+
+  if (channelIds.length === 0) {
+    return { ok: false, ingestedCount: 0, error: 'Select a Discord channel first.' };
+  }
+
+  let ingestedCount = 0;
+  for (const chId of channelIds.slice(0, 4)) {
+    const lastPoll = lastChannelPollAt.get(chId) || 0;
+    if (!force && Date.now() - lastPoll < 2500) continue;
+    lastChannelPollAt.set(chId, Date.now());
+
+    try {
+      const afterId = discordBridge.lastMessageIdByChannel[chId];
+      const url = afterId
+        ? `https://discord.com/api/v10/channels/${chId}/messages?after=${encodeURIComponent(afterId)}&limit=20`
+        : `https://discord.com/api/v10/channels/${chId}/messages?limit=10`;
+
+      const { res } = await timedFetch(
+        url,
+        {
+          method: 'GET',
+          headers: { Authorization: `Bot ${token}` },
+        },
+        6000
+      );
+      if (!res.ok) continue;
+
+      const msgs = (await res.json()) as RawDiscordMessage[];
+      if (!Array.isArray(msgs) || msgs.length === 0) continue;
+
+      // Discord returns newest-first; process oldest-first
+      const ordered = [...msgs].reverse();
+      const cutoffMs = Date.now() - 120 * 1000;
+
+      for (const m of ordered) {
+        if (!afterId) {
+          // On initial sync, only treat very recent (<2m) human messages as live prompts; mark older ones seen
+          const ts = m.timestamp ? new Date(m.timestamp).getTime() : 0;
+          discordBridge.lastMessageIdByChannel[chId] = m.id;
+          if (!ts || ts < cutoffMs) {
+            if (!discordBridge.processedDiscordMsgIds.includes(m.id)) {
+              discordBridge.processedDiscordMsgIds.push(m.id);
+            }
+            continue;
+          }
+        }
+        const r = await handleInboundDiscordMessage(m);
+        if (r.handled) ingestedCount += 1;
+      }
+      saveMissionsStore();
+    } catch {
+      // ignore transient channel fetch error
+    }
+  }
+
+  return { ok: true, ingestedCount };
+}
+
+export async function connectDiscordBot(params: {
+  botToken?: string;
+  defaultChannelId?: string;
+  defaultWebhookUrl?: string;
+}): Promise<{ ok: boolean; error?: string; discordBridge: ReturnType<typeof getPublicDiscordBridgeStatus> }> {
+  loadMissionsStore(true);
+  const candidateToken = (params.botToken || getActiveDiscordBotToken()).trim();
+  if (!candidateToken) {
+    return {
+      ok: false,
+      error: 'Enter a Discord Bot Token to connect two-way sync.',
+      discordBridge: getPublicDiscordBridgeStatus(),
+    };
+  }
+
+  try {
+    const { res: meRes } = await timedFetch(
+      'https://discord.com/api/v10/users/@me',
+      { method: 'GET', headers: { Authorization: `Bot ${candidateToken}` } },
+      7000
+    );
+    if (!meRes.ok) {
+      discordBridge.connected = false;
+      discordBridge.gatewayStatus = 'error';
+      discordBridge.gatewayError = `Discord rejected bot token (HTTP ${meRes.status}).`;
+      return {
+        ok: false,
+        error: discordBridge.gatewayError,
+        discordBridge: getPublicDiscordBridgeStatus(),
+      };
+    }
+
+    const me = (await meRes.json()) as { id: string; username: string };
+    discordBridge.botToken = candidateToken;
+    discordBridge.botUserId = me.id;
+    discordBridge.botUsername = me.username;
+    discordBridge.connected = true;
+    discordBridge.gatewayError = null;
+    if (typeof params.defaultWebhookUrl === 'string') {
+      discordBridge.defaultWebhookUrl = params.defaultWebhookUrl.trim();
+    }
+
+    // Discover Guilds & Text Channels
+    const channels: DiscordChannelOption[] = [];
+    const { res: guildsRes } = await timedFetch(
+      'https://discord.com/api/v10/users/@me/guilds',
+      { method: 'GET', headers: { Authorization: `Bot ${candidateToken}` } },
+      7000
+    );
+    if (guildsRes.ok) {
+      const guilds = (await guildsRes.json()) as Array<{ id: string; name: string }>;
+      for (const g of guilds.slice(0, 8)) {
+        const { res: chRes } = await timedFetch(
+          `https://discord.com/api/v10/guilds/${g.id}/channels`,
+          { method: 'GET', headers: { Authorization: `Bot ${candidateToken}` } },
+          6000
+        );
+        if (chRes.ok) {
+          const list = (await chRes.json()) as Array<{ id: string; name: string; type: number }>;
+          for (const ch of list) {
+            if (ch.type === 0 || ch.type === 5) {
+              channels.push({
+                id: ch.id,
+                name: ch.name,
+                guildId: g.id,
+                guildName: g.name,
+              });
+            }
+          }
+        }
+      }
+    }
+    discordBridge.availableChannels = channels;
+
+    const chosenId = (params.defaultChannelId || discordBridge.defaultChannelId || channels[0]?.id || '').trim();
+    if (chosenId) {
+      discordBridge.defaultChannelId = chosenId;
+      const matched = channels.find((c) => c.id === chosenId);
+      discordBridge.defaultChannelName = matched ? `#${matched.name}` : `#${chosenId.slice(-4)}`;
+    }
+
+    saveMissionsStore();
+    restartDiscordGatewayLoop();
+
+    if (chosenId) {
+      await syncDiscordChannelMessages(true);
+    }
+
+    return { ok: true, discordBridge: getPublicDiscordBridgeStatus() };
+  } catch (err) {
+    discordBridge.gatewayStatus = 'error';
+    discordBridge.gatewayError = err instanceof Error ? err.message : 'Failed to connect Discord bot.';
+    return {
+      ok: false,
+      error: discordBridge.gatewayError,
+      discordBridge: getPublicDiscordBridgeStatus(),
+    };
+  }
+}
+
+// Persistent Discord Gateway WebSocket client (active in Node / Express server)
+let discordWs: WebSocket | null = null;
+let discordHeartbeatTimer: ReturnType<typeof setInterval> | null = null;
+let discordReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let discordLastSeq: number | null = null;
+let discordGatewayStarted = false;
+
+export function stopDiscordGatewayLoop() {
+  discordGatewayStarted = false;
+  if (discordHeartbeatTimer) {
+    clearInterval(discordHeartbeatTimer);
+    discordHeartbeatTimer = null;
+  }
+  if (discordReconnectTimer) {
+    clearTimeout(discordReconnectTimer);
+    discordReconnectTimer = null;
+  }
+  if (discordWs) {
+    try {
+      discordWs.close();
+    } catch {
+      // ignore
+    }
+    discordWs = null;
+  }
+  discordBridge.gatewayStatus = 'disconnected';
+}
+
+export function restartDiscordGatewayLoop() {
+  stopDiscordGatewayLoop();
+  startDiscordGatewayLoop();
+}
+
+export function startDiscordGatewayLoop() {
+  if (process.env.VERCEL || typeof globalThis.WebSocket !== 'function') return;
+  loadMissionsStore(true);
+  const token = getActiveDiscordBotToken();
+  if (!token) {
+    discordBridge.gatewayStatus = 'disconnected';
+    return;
+  }
+  if (discordGatewayStarted && discordWs && discordWs.readyState <= 1) return;
+
+  discordGatewayStarted = true;
+  discordBridge.gatewayStatus = 'connecting';
+  discordBridge.gatewayError = null;
+
+  try {
+    const ws = new globalThis.WebSocket('wss://gateway.discord.gg/?v=10&encoding=json');
+    discordWs = ws;
+
+    ws.addEventListener('message', (event) => {
+      try {
+        const payload = JSON.parse(String(event.data)) as {
+          op: number;
+          s?: number | null;
+          t?: string | null;
+          d?: Record<string, unknown>;
+        };
+        if (typeof payload.s === 'number') {
+          discordLastSeq = payload.s;
+        }
+        if (payload.op === 10 && payload.d) {
+          const intervalMs = Number(payload.d.heartbeat_interval || 41250);
+          if (discordHeartbeatTimer) clearInterval(discordHeartbeatTimer);
+          discordHeartbeatTimer = setInterval(() => {
+            if (ws.readyState === 1) {
+              ws.send(JSON.stringify({ op: 1, d: discordLastSeq }));
+            }
+          }, intervalMs);
+
+          // Send Gateway Identify with GUILDS (1) | GUILD_MESSAGES (512) | DIRECT_MESSAGES (4096) | MESSAGE_CONTENT (32768)
+          ws.send(
+            JSON.stringify({
+              op: 2,
+              d: {
+                token,
+                intents: 37377,
+                properties: {
+                  os: 'linux',
+                  browser: 'clawmesh',
+                  device: 'clawmesh',
+                },
+              },
+            })
+          );
+        } else if (payload.op === 0 && payload.t === 'READY' && payload.d) {
+          const user = payload.d.user as { id?: string; username?: string } | undefined;
+          if (user?.id) discordBridge.botUserId = user.id;
+          if (user?.username) discordBridge.botUsername = user.username;
+          discordBridge.connected = true;
+          discordBridge.gatewayStatus = 'connected';
+          discordBridge.gatewayError = null;
+          saveMissionsStore();
+        } else if (payload.op === 0 && payload.t === 'MESSAGE_CREATE' && payload.d) {
+          void handleInboundDiscordMessage(payload.d as unknown as RawDiscordMessage);
+        }
+      } catch {
+        // ignore malformed gateway frame
+      }
+    });
+
+    ws.addEventListener('close', (ev) => {
+      if (discordHeartbeatTimer) {
+        clearInterval(discordHeartbeatTimer);
+        discordHeartbeatTimer = null;
+      }
+      discordWs = null;
+      discordGatewayStarted = false;
+      if (ev.code === 4014) {
+        discordBridge.gatewayStatus = 'error';
+        discordBridge.gatewayError =
+          'Enable "Message Content Intent" in Discord Developer Portal -> Bot -> Privileged Gateway Intents.';
+        return;
+      }
+      if (ev.code === 4004) {
+        discordBridge.gatewayStatus = 'error';
+        discordBridge.gatewayError = 'Discord rejected the bot token.';
+        return;
+      }
+      discordBridge.gatewayStatus = 'disconnected';
+      if (getActiveDiscordBotToken()) {
+        discordReconnectTimer = setTimeout(() => {
+          startDiscordGatewayLoop();
+        }, 6000);
+      }
+    });
+
+    ws.addEventListener('error', () => {
+      discordBridge.gatewayStatus = 'error';
+      discordBridge.gatewayError = 'Discord Gateway WebSocket connection error (REST polling fallback active).';
+    });
+  } catch (err) {
+    discordGatewayStarted = false;
+    discordBridge.gatewayStatus = 'error';
+    discordBridge.gatewayError = err instanceof Error ? err.message : 'Unable to start Discord Gateway';
   }
 }
 
@@ -1523,7 +2276,7 @@ export async function executeMissionStep(agentId: string): Promise<MissionAgent 
         appendMissionMessage(agent, {
           sender: 'discord',
           kind: 'discord_sync',
-          text: `Sent alert to Discord (${agent.discordChannelLabel || 'linked webhook'})`,
+          text: `Sent alert to Discord (${agent.discordChannelLabel || 'linked channel'})`,
           discordDelivered: true,
         });
       }
@@ -1575,24 +2328,13 @@ export async function executeMissionStep(agentId: string): Promise<MissionAgent 
         modelUsed: routedModel,
       });
 
-      const discordRes = await dispatchMissionToDiscord(agent, {
+      await dispatchMissionToDiscord(agent, {
         title: `💬 ${agent.name} asks for your input`,
-        description: `**Step ${agent.stepCount} Summary:**\n${parsed.summary.slice(0, 1200)}\n\n**Question:**\n${qText}`,
+        description: `${parsed.summary.slice(0, 1200)}\n\n**Question:** ${qText}`,
         color: 0xf59e0b,
         pingUser: true,
-        fields: [
-          { name: 'Options', value: opts.map((o, i) => `${i + 1}. ${o}`).join('\n'), inline: true },
-          { name: 'Reply via Discord', value: `\`!reply ${agent.id} <your answer>\``, inline: true },
-        ],
+        plainText: `**${agent.name}** needs your input: ${qText}\n_(Reply in Discord or Mission Control)_`,
       });
-      if (discordRes.ok) {
-        appendMissionMessage(agent, {
-          sender: 'discord',
-          kind: 'discord_sync',
-          text: `Delivered question to Discord (${agent.discordChannelLabel || 'linked webhook'})`,
-          discordDelivered: true,
-        });
-      }
     } else if (parsed.action === 'completed' || reachedCap) {
       agent.status = 'completed';
       agent.nextRunAt = null;
@@ -1605,7 +2347,7 @@ export async function executeMissionStep(agentId: string): Promise<MissionAgent 
           : 'Objective completed.',
       });
 
-      const discordRes = await dispatchMissionToDiscord(agent, {
+      await dispatchMissionToDiscord(agent, {
         title: `✅ ${agent.name} completed mission`,
         description: parsed.summary,
         color: 0x10b981,
@@ -1614,20 +2356,12 @@ export async function executeMissionStep(agentId: string): Promise<MissionAgent 
           { name: 'Steps', value: `${agent.stepCount}/${agent.maxSteps}`, inline: true },
         ],
       });
-      if (discordRes.ok) {
-        appendMissionMessage(agent, {
-          sender: 'discord',
-          kind: 'discord_sync',
-          text: `Posted completion summary to Discord (${agent.discordChannelLabel || 'linked webhook'})`,
-          discordDelivered: true,
-        });
-      }
     } else {
       agent.status = 'running';
       agent.pendingQuestion = null;
       agent.nextRunAt = new Date(Date.now() + Math.max(10, agent.intervalSec) * 1000).toISOString();
 
-      const discordRes = await dispatchMissionToDiscord(agent, {
+      await dispatchMissionToDiscord(agent, {
         title: `🛰️ ${agent.name} · Step ${agent.stepCount}/${agent.maxSteps}`,
         description: parsed.summary,
         color: 0x5865f2,
@@ -1636,14 +2370,6 @@ export async function executeMissionStep(agentId: string): Promise<MissionAgent 
           { name: 'Next Run', value: `in ${agent.intervalSec}s`, inline: true },
         ],
       });
-      if (discordRes.ok) {
-        appendMissionMessage(agent, {
-          sender: 'discord',
-          kind: 'discord_sync',
-          text: `Streamed step ${agent.stepCount} to Discord (${agent.discordChannelLabel || 'linked webhook'})`,
-          discordDelivered: true,
-        });
-      }
     }
 
     recordTailmateLog({
@@ -1696,9 +2422,9 @@ export async function replyToMissionAgent(params: {
     agent.pendingQuestion = null;
     agent.nextRunAt = null;
     appendMissionMessage(agent, {
-      sender: 'user',
+      sender: params.source === 'discord' ? 'discord' : 'user',
       kind: 'input',
-      text: `${trimmed} (via ${params.source})`,
+      text: `${params.senderName ? `${params.senderName}: ` : ''}${trimmed}`,
     });
     saveMissionsStore();
     return { ok: true, agent };
@@ -1709,9 +2435,9 @@ export async function replyToMissionAgent(params: {
     agent.pendingQuestion = null;
     agent.nextRunAt = null;
     appendMissionMessage(agent, {
-      sender: 'user',
+      sender: params.source === 'discord' ? 'discord' : 'user',
       kind: 'input',
-      text: `${trimmed} (via ${params.source})`,
+      text: `${params.senderName ? `${params.senderName}: ` : ''}${trimmed}`,
     });
     saveMissionsStore();
     return { ok: true, agent };
@@ -1730,8 +2456,8 @@ export async function replyToMissionAgent(params: {
   let discordSynced = false;
   if (params.source === 'dashboard') {
     const syncRes = await dispatchMissionToDiscord(agent, {
-      title: `📥 Input received for ${agent.name}`,
-      description: `**Operator:** ${trimmed}`,
+      title: `💬 Operator -> ${agent.name}`,
+      description: trimmed,
       color: 0x0ea5e9,
     });
     discordSynced = syncRes.ok;
@@ -1746,6 +2472,7 @@ export async function replyToMissionAgent(params: {
 
 export async function tickDueMissionAgents(): Promise<{ steppedIds: string[]; totalAgents: number }> {
   loadMissionsStore(true);
+  await syncDiscordChannelMessages(false);
   const now = Date.now();
   const due = missionAgents.filter(
     (a) =>
@@ -4255,6 +4982,9 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
     if (pathname === '/api/missions') {
       if (method === 'GET') {
         loadMissionsStore(true);
+        if (getActiveDiscordBotToken() && (discordBridge.defaultChannelId || missionAgents.some((a) => a.discordChannelId))) {
+          await syncDiscordChannelMessages(false);
+        }
         const agents = [...missionAgents].sort(
           (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
         );
@@ -4269,9 +4999,14 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
               waitingInput: agents.filter((a) => a.status === 'waiting_input').length,
               paused: agents.filter((a) => a.status === 'paused').length,
               completed: agents.filter((a) => a.status === 'completed').length,
-              discordLinked: agents.filter((a) => Boolean(a.discordWebhookUrl.trim())).length,
+              discordLinked: agents.filter(
+                (a) =>
+                  Boolean(a.discordWebhookUrl.trim()) ||
+                  Boolean((a.discordChannelId || discordBridge.defaultChannelId).trim() && getActiveDiscordBotToken())
+              ).length,
             },
             serverRunnerActive: !process.env.VERCEL,
+            discordBridge: getPublicDiscordBridgeStatus(),
           },
           { 'Cache-Control': 'no-store, no-cache, must-revalidate' }
         );
@@ -4290,6 +5025,7 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
           maxSteps?: number;
           inputMode?: MissionInputMode;
           discordWebhookUrl?: string;
+          discordChannelId?: string;
           discordChannelLabel?: string;
           discordMentionUserId?: string;
           autoStart?: boolean;
@@ -4320,6 +5056,17 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
           body.inputMode === 'every_step' || body.inputMode === 'autonomous' ? body.inputMode : 'auto';
         const nowIso = new Date().toISOString();
 
+        const resolvedChannelId = (
+          body.discordChannelId ||
+          discordBridge.defaultChannelId ||
+          process.env.DISCORD_CHANNEL_ID ||
+          ''
+        ).trim();
+        const channelMeta = discordBridge.availableChannels.find((c) => c.id === resolvedChannelId);
+        const resolvedChannelLabel =
+          (body.discordChannelLabel || '').trim() ||
+          (channelMeta ? `#${channelMeta.name}` : discordBridge.defaultChannelName || '#mission-ops');
+
         const agent: MissionAgent = {
           id: `ma-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
           name: (body.name || '').trim().slice(0, 60) || `Sub-Agent ${missionAgents.length + 1}`,
@@ -4332,9 +5079,16 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
           stepCount: 0,
           inputMode,
           status: autoStart ? 'running' : 'paused',
-          discordWebhookUrl: (body.discordWebhookUrl || process.env.DISCORD_WEBHOOK_URL || '').trim(),
-          discordChannelLabel: (body.discordChannelLabel || '').trim() || '#mission-ops',
+          discordWebhookUrl: (
+            body.discordWebhookUrl ||
+            discordBridge.defaultWebhookUrl ||
+            process.env.DISCORD_WEBHOOK_URL ||
+            ''
+          ).trim(),
+          discordChannelId: resolvedChannelId,
+          discordChannelLabel: resolvedChannelLabel,
           discordMentionUserId: (body.discordMentionUserId || '').trim(),
+          discordMessageIds: [],
           pendingQuestion: null,
           messages: [
             {
@@ -4356,7 +5110,10 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
         missionAgents.unshift(agent);
         saveMissionsStore();
 
-        if (agent.discordWebhookUrl) {
+        const hasDiscordTarget =
+          Boolean(agent.discordWebhookUrl) ||
+          Boolean(agent.discordChannelId && getActiveDiscordBotToken());
+        if (hasDiscordTarget) {
           const pingRes = await dispatchMissionToDiscord(agent, {
             title: `🚀 Sub-Agent Launched: ${agent.name}`,
             description: `**Role:** ${agent.role}\n**Objective:** ${agent.objective}`,
@@ -4364,14 +5121,14 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
             fields: [
               { name: 'Model', value: `\`${agent.providerId}/${agent.modelId}\``, inline: true },
               { name: 'Cadence', value: `${agent.intervalSec}s · Max ${agent.maxSteps} steps`, inline: true },
-              { name: 'Reply Command', value: `\`!reply ${agent.id} <message>\``, inline: false },
             ],
+            plainText: `🚀 Launched **${agent.name}** (\`${agent.id}\`). Reply directly in this channel anytime to steer or answer it.`,
           });
           if (pingRes.ok) {
             appendMissionMessage(agent, {
               sender: 'discord',
               kind: 'discord_sync',
-              text: `Linked and announced launch in Discord (${agent.discordChannelLabel})`,
+              text: `Linked & announced in Discord (${agent.discordChannelLabel})`,
               discordDelivered: true,
             });
             saveMissionsStore();
@@ -4402,12 +5159,63 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
       }
     }
 
+    if (method === 'POST' && pathname === '/api/missions/discord/connect') {
+      const body = (await readJsonBody(req)) as {
+        botToken?: string;
+        defaultChannelId?: string;
+        defaultWebhookUrl?: string;
+      };
+      const result = await connectDiscordBot(body);
+      sendJson(res, result.ok ? 200 : 400, result);
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/missions/discord/disconnect') {
+      stopDiscordGatewayLoop();
+      discordBridge.botToken = '';
+      discordBridge.connected = false;
+      discordBridge.botUserId = '';
+      discordBridge.botUsername = '';
+      discordBridge.gatewayError = null;
+      saveMissionsStore();
+      sendJson(res, 200, { ok: true, discordBridge: getPublicDiscordBridgeStatus() });
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/missions/discord/sync') {
+      const syncRes = await syncDiscordChannelMessages(true);
+      loadMissionsStore(true);
+      sendJson(res, syncRes.ok ? 200 : 400, {
+        ...syncRes,
+        discordBridge: getPublicDiscordBridgeStatus(),
+        agents: [...missionAgents].sort(
+          (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
+        ),
+      });
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/missions/discord/send') {
+      loadMissionsStore(true);
+      const body = (await readJsonBody(req)) as { channelId?: string; message?: string };
+      const chId = (body.channelId || discordBridge.defaultChannelId || '').trim();
+      const text = (body.message || '').trim();
+      if (!chId || !text) {
+        sendJson(res, 400, { error: 'channelId and message are required' });
+        return;
+      }
+      const postRes = await postPlainDiscordChannelMessage(chId, text);
+      sendJson(res, postRes.ok ? 200 : 400, postRes);
+      return;
+    }
+
     if (method === 'POST' && pathname === '/api/missions/action') {
       loadMissionsStore(true);
       const body = (await readJsonBody(req)) as {
         id?: string;
         action?: 'start' | 'pause' | 'resume' | 'step' | 'complete' | 'reset' | 'update_discord';
         discordWebhookUrl?: string;
+        discordChannelId?: string;
         discordChannelLabel?: string;
         discordMentionUserId?: string;
       };
@@ -4419,6 +5227,11 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
 
       if (typeof body.discordWebhookUrl === 'string') {
         agent.discordWebhookUrl = body.discordWebhookUrl.trim();
+      }
+      if (typeof body.discordChannelId === 'string') {
+        agent.discordChannelId = body.discordChannelId.trim();
+        const ch = discordBridge.availableChannels.find((c) => c.id === agent.discordChannelId);
+        if (ch) agent.discordChannelLabel = `#${ch.name}`;
       }
       if (typeof body.discordChannelLabel === 'string' && body.discordChannelLabel.trim()) {
         agent.discordChannelLabel = body.discordChannelLabel.trim();
@@ -4432,9 +5245,9 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
         appendMissionMessage(agent, {
           sender: 'system',
           kind: 'discord_sync',
-          text: agent.discordWebhookUrl
+          text: agent.discordChannelId || agent.discordWebhookUrl
             ? `Updated Discord link (${agent.discordChannelLabel}).`
-            : 'Cleared Discord webhook link.',
+            : 'Cleared Discord link.',
         });
         saveMissionsStore();
         sendJson(res, 200, { ok: true, agent });
@@ -4540,14 +5353,14 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
         pingUser: agent.status === 'waiting_input',
         fields: [
           { name: 'Step', value: `${agent.stepCount}/${agent.maxSteps}`, inline: true },
-          { name: 'Reply via Discord', value: `\`!reply ${agent.id} <your input>\``, inline: true },
+          { name: 'How to reply', value: 'Reply directly in this channel or Mission Control', inline: true },
         ],
       });
       if (resDiscord.ok) {
         appendMissionMessage(agent, {
           sender: 'discord',
           kind: 'discord_sync',
-          text: `Manual Discord update pushed to ${agent.discordChannelLabel}`,
+          text: `Pushed live update to Discord (${agent.discordChannelLabel})`,
           discordDelivered: true,
         });
         saveMissionsStore();

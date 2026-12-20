@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Bot,
   Check,
   CheckCircle2,
@@ -17,10 +18,17 @@ import {
   Send,
   StepForward,
   Trash2,
+  Unplug,
   User,
 } from 'lucide-react';
 import type { InferenceProviderId, ModelSpec } from '../data/platforms';
-import type { MissionAgent, MissionInputMode, MissionStatus } from '../../api/index';
+import type {
+  DiscordChannelOption,
+  DiscordFeedEntry,
+  MissionAgent,
+  MissionInputMode,
+  MissionStatus,
+} from '../../api/index';
 
 interface MissionControllerProps {
   models: ModelSpec[];
@@ -36,6 +44,23 @@ interface MissionSummary {
   paused: number;
   completed: number;
   discordLinked: number;
+}
+
+interface DiscordBridgePublic {
+  hasBotToken: boolean;
+  tokenMasked: string;
+  connected: boolean;
+  botUserId: string;
+  botUsername: string;
+  defaultChannelId: string;
+  defaultChannelName: string;
+  defaultWebhookUrl: string;
+  gatewayStatus: 'disconnected' | 'connecting' | 'connected' | 'error';
+  gatewayError: string | null;
+  messageContentWarning: boolean;
+  lastInboundAt: string | null;
+  availableChannels: DiscordChannelOption[];
+  recentChannelFeed: DiscordFeedEntry[];
 }
 
 interface PresetTemplate {
@@ -54,9 +79,9 @@ const ROLE_PRESETS: PresetTemplate[] = [
     id: 'research',
     label: 'Research Analyst',
     name: 'Research Brief Agent',
-    role: 'Deep Research & Decision Analyst',
+    role: 'Background Research & Analysis',
     objective:
-      'Break down the topic into clear findings, verify trade-offs step-by-step, and ask for operator direction before finalizing recommendations.',
+      'Investigate the topic step by step in the background, share concise updates in Discord and Mission Control, and only pause if you need a key decision from me.',
     intervalSec: 30,
     maxSteps: 6,
     inputMode: 'auto',
@@ -65,33 +90,33 @@ const ROLE_PRESETS: PresetTemplate[] = [
     id: 'ops',
     label: 'Infra Watchdog',
     name: 'Gateway Ops Watchdog',
-    role: 'Background Quota & Endpoint Monitor',
+    role: 'Background Health Monitor',
     objective:
-      'Continuously review API failover health, latency patterns, and potential bottlenecks, alerting Discord whenever human approval is needed.',
+      'Monitor gateway routing and error risks continuously, posting key alerts to Discord and accepting follow-up commands from chat.',
     intervalSec: 60,
     maxSteps: 10,
     inputMode: 'auto',
   },
   {
     id: 'auditor',
-    label: 'Code Auditor',
-    name: 'PR & Architecture Auditor',
-    role: 'Interactive Code Review Sub-Agent',
+    label: 'Interactive Reviewer',
+    name: 'Interactive Plan Reviewer',
+    role: 'Collaborative Sub-Agent',
     objective:
-      'Inspect technical assumptions, propose one concrete improvement per step, and ask the operator to approve or redirect after each step.',
+      'Work collaboratively one stage at a time, asking me in both Discord and Mission Control before moving to the next stage.',
     intervalSec: 30,
     maxSteps: 5,
     inputMode: 'every_step',
   },
   {
     id: 'digest',
-    label: 'Discord Digest',
-    name: 'Discord Ops Reporter',
-    role: 'Autonomous Channel Summarizer',
+    label: 'Autonomous Worker',
+    name: 'Autonomous Task Runner',
+    role: 'Background Executor',
     objective:
-      'Draft structured progress updates and action checklists ready to post directly to the linked Discord channel.',
-    intervalSec: 120,
-    maxSteps: 5,
+      'Complete the task autonomously from start to finish and post the final deliverable in Discord unless interrupted by a chat message.',
+    intervalSec: 25,
+    maxSteps: 6,
     inputMode: 'autonomous',
   },
 ];
@@ -103,7 +128,7 @@ const STATUS_META: Record<MissionStatus, { label: string; dotClass: string; text
     textClass: 'text-emerald-700',
   },
   waiting_input: {
-    label: 'Needs Input',
+    label: 'Waiting Input',
     dotClass: 'bg-amber-500 animate-pulse',
     textClass: 'text-amber-700',
   },
@@ -152,23 +177,55 @@ export function MissionController({
     discordLinked: 0,
   });
   const [serverRunnerActive, setServerRunnerActive] = useState(true);
+  const [discordBridge, setDiscordBridge] = useState<DiscordBridgePublic>({
+    hasBotToken: false,
+    tokenMasked: '',
+    connected: false,
+    botUserId: '',
+    botUsername: '',
+    defaultChannelId: '',
+    defaultChannelName: '',
+    defaultWebhookUrl: '',
+    gatewayStatus: 'disconnected',
+    gatewayError: null,
+    messageContentWarning: false,
+    lastInboundAt: null,
+    availableChannels: [],
+    recentChannelFeed: [],
+  });
+
   const [loading, setLoading] = useState(true);
   const [ticking, setTicking] = useState(false);
+  const [syncingDiscord, setSyncingDiscord] = useState(false);
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [statusFilter, setStatusFilter] = useState<'all' | 'running' | 'waiting_input' | 'paused'>('all');
+
+  // Discord Connection panel
+  const [showDiscordSetup, setShowDiscordSetup] = useState(false);
+  const [botTokenInput, setBotTokenInput] = useState('');
+  const [selectedBridgeChannelId, setSelectedBridgeChannelId] = useState('');
+  const [bridgeWebhookInput, setBridgeWebhookInput] = useState(() => {
+    try {
+      return localStorage.getItem('openclaw_discord_webhook') || '';
+    } catch {
+      return '';
+    }
+  });
+  const [connectingBridge, setConnectingBridge] = useState(false);
 
   // Create Sub-Agent drawer
   const [showCreateForm, setShowCreateForm] = useState(false);
   const [creating, setCreating] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [nameInput, setNameInput] = useState('Research Brief Agent');
-  const [roleInput, setRoleInput] = useState('Background Decision & Research Sub-Agent');
+  const [roleInput, setRoleInput] = useState('Background Sub-Agent');
   const [objectiveInput, setObjectiveInput] = useState('');
   const [modelSelection, setModelSelection] = useState(`${primaryProvider}::${primaryModel}`);
   const [intervalSec, setIntervalSec] = useState(30);
   const [maxSteps, setMaxSteps] = useState(8);
   const [inputMode, setInputMode] = useState<MissionInputMode>('auto');
+  const [agentChannelId, setAgentChannelId] = useState('');
   const [discordWebhookUrl, setDiscordWebhookUrl] = useState(() => {
     try {
       return localStorage.getItem('openclaw_discord_webhook') || '';
@@ -189,18 +246,15 @@ export function MissionController({
 
   // Inline Discord link editor for selected sub-agent
   const [editingDiscord, setEditingDiscord] = useState(false);
+  const [editChannelId, setEditChannelId] = useState('');
   const [editWebhookUrl, setEditWebhookUrl] = useState('');
   const [editChannelLabel, setEditChannelLabel] = useState('#mission-ops');
   const [editMentionUserId, setEditMentionUserId] = useState('');
-
-  // Collapsible Discord Two-Way Bot Bridge snippet
-  const [showDiscordRelay, setShowDiscordRelay] = useState(false);
-  const [relayLang, setRelayLang] = useState<'python' | 'node'>('python');
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
   const threadEndRef = useRef<HTMLDivElement | null>(null);
+  const initializedPanelRef = useRef(false);
 
-  // Keep default model dropdown synchronized if user has not manually picked another
   useEffect(() => {
     if (models.length === 0) return;
     const exists = models.some((m) => `${m.providerId}::${m.id}` === modelSelection);
@@ -218,12 +272,28 @@ export function MissionController({
         agents: MissionAgent[];
         summary: MissionSummary;
         serverRunnerActive: boolean;
+        discordBridge?: DiscordBridgePublic;
       };
       const list = Array.isArray(data.agents) ? data.agents : [];
       setAgents(list);
       if (data.summary) setSummary(data.summary);
       if (typeof data.serverRunnerActive === 'boolean') {
         setServerRunnerActive(data.serverRunnerActive);
+      }
+      if (data.discordBridge) {
+        setDiscordBridge(data.discordBridge);
+        if (data.discordBridge.defaultChannelId && !selectedBridgeChannelId) {
+          setSelectedBridgeChannelId(data.discordBridge.defaultChannelId);
+        }
+        if (data.discordBridge.defaultChannelId && !agentChannelId) {
+          setAgentChannelId(data.discordBridge.defaultChannelId);
+        }
+        if (!initializedPanelRef.current) {
+          initializedPanelRef.current = true;
+          if (!data.discordBridge.connected && !data.discordBridge.defaultWebhookUrl) {
+            setShowDiscordSetup(true);
+          }
+        }
       }
       setSelectedId((prev) => {
         if (prev && list.some((a) => a.id === prev)) return prev;
@@ -238,17 +308,18 @@ export function MissionController({
 
   useEffect(() => {
     void fetchMissions(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Poll live status every 5s
+  // Poll live status + Discord inbound REST bridge every 4s
   useEffect(() => {
     const id = window.setInterval(() => {
       void fetchMissions(true);
-    }, 5000);
+    }, 4000);
     return () => window.clearInterval(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Drive background ticks from browser too (ensures Vercel serverless deployments also advance smoothly)
   const hasRunningAgents = agents.some((a) => a.status === 'running');
   useEffect(() => {
     if (!hasRunningAgents) return;
@@ -258,6 +329,7 @@ export function MissionController({
       });
     }, 10000);
     return () => window.clearInterval(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hasRunningAgents]);
 
   const filteredAgents = useMemo(() => {
@@ -270,18 +342,17 @@ export function MissionController({
     [agents, selectedId]
   );
 
-  // Sync Discord edit inputs when switching selected agent
   useEffect(() => {
     if (!selectedAgent) {
       setEditingDiscord(false);
       return;
     }
+    setEditChannelId(selectedAgent.discordChannelId || discordBridge.defaultChannelId || '');
     setEditWebhookUrl(selectedAgent.discordWebhookUrl || '');
     setEditChannelLabel(selectedAgent.discordChannelLabel || '#mission-ops');
     setEditMentionUserId(selectedAgent.discordMentionUserId || '');
-  }, [selectedAgent?.id]);
+  }, [selectedAgent?.id, discordBridge.defaultChannelId]);
 
-  // Auto-scroll communication thread on new messages
   useEffect(() => {
     threadEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   }, [selectedAgent?.messages.length, selectedAgent?.id]);
@@ -293,6 +364,104 @@ export function MissionController({
     setIntervalSec(preset.intervalSec);
     setMaxSteps(preset.maxSteps);
     setInputMode(preset.inputMode);
+  }
+
+  async function handleConnectDiscordBot(e: React.FormEvent) {
+    e.preventDefault();
+    setConnectingBridge(true);
+    setActionNotice(null);
+    try {
+      if (bridgeWebhookInput.trim().startsWith('https://discord.com/api/webhooks/')) {
+        try {
+          localStorage.setItem('openclaw_discord_webhook', bridgeWebhookInput.trim());
+        } catch {
+          // ignore
+        }
+      }
+      const res = await fetch('/api/missions/discord/connect', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          botToken: botTokenInput.trim() || undefined,
+          defaultChannelId: selectedBridgeChannelId.trim() || undefined,
+          defaultWebhookUrl: bridgeWebhookInput.trim() || undefined,
+        }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        error?: string;
+        discordBridge?: DiscordBridgePublic;
+      };
+      if (!res.ok || !data.ok) {
+        setActionNotice({
+          ok: false,
+          text: data.error || 'Could not connect Discord Bot.',
+        });
+      } else {
+        setBotTokenInput('');
+        if (data.discordBridge) {
+          setDiscordBridge(data.discordBridge);
+          setSelectedBridgeChannelId(data.discordBridge.defaultChannelId);
+          setAgentChannelId(data.discordBridge.defaultChannelId);
+        }
+        setActionNotice({
+          ok: true,
+          text: `Connected Discord bot @${data.discordBridge?.botUsername || 'bot'} (${data.discordBridge?.defaultChannelName || 'channel ready'}). Messages typed in Discord now flow directly into Mission Control.`,
+        });
+      }
+    } catch (err) {
+      setActionNotice({
+        ok: false,
+        text: err instanceof Error ? err.message : 'Failed to connect Discord.',
+      });
+    } finally {
+      setConnectingBridge(false);
+    }
+  }
+
+  async function handleDisconnectDiscordBot() {
+    setConnectingBridge(true);
+    try {
+      const res = await fetch('/api/missions/discord/disconnect', { method: 'POST' });
+      const data = (await res.json()) as { discordBridge?: DiscordBridgePublic };
+      if (data.discordBridge) setDiscordBridge(data.discordBridge);
+      setActionNotice({ ok: true, text: 'Disconnected Discord bot token.' });
+    } finally {
+      setConnectingBridge(false);
+    }
+  }
+
+  async function handleSyncDiscordNow() {
+    setSyncingDiscord(true);
+    setActionNotice(null);
+    try {
+      const res = await fetch('/api/missions/discord/sync', { method: 'POST' });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        ingestedCount?: number;
+        error?: string;
+        discordBridge?: DiscordBridgePublic;
+        agents?: MissionAgent[];
+      };
+      if (data.discordBridge) setDiscordBridge(data.discordBridge);
+      if (Array.isArray(data.agents)) setAgents(data.agents);
+      if (!res.ok || !data.ok) {
+        setActionNotice({
+          ok: false,
+          text: data.error || 'Unable to sync Discord channel.',
+        });
+      } else {
+        setActionNotice({
+          ok: true,
+          text:
+            data.ingestedCount && data.ingestedCount > 0
+              ? `Synced ${data.ingestedCount} new message(s) from Discord.`
+              : 'Discord channel synced — up to date.',
+        });
+      }
+    } finally {
+      setSyncingDiscord(false);
+    }
   }
 
   async function handleCreateAgent(e: React.FormEvent) {
@@ -316,6 +485,9 @@ export function MissionController({
           // ignore
         }
       }
+      const chosenChannel = discordBridge.availableChannels.find(
+        (c) => c.id === (agentChannelId || discordBridge.defaultChannelId)
+      );
       const res = await fetch('/api/missions', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -329,7 +501,9 @@ export function MissionController({
           maxSteps,
           inputMode,
           discordWebhookUrl: discordWebhookUrl.trim(),
-          discordChannelLabel: discordChannelLabel.trim() || '#mission-ops',
+          discordChannelId: (agentChannelId || discordBridge.defaultChannelId || '').trim(),
+          discordChannelLabel:
+            chosenChannel ? `#${chosenChannel.name}` : discordChannelLabel.trim() || '#mission-ops',
           discordMentionUserId: discordMentionUserId.trim(),
           autoStart,
         }),
@@ -344,7 +518,7 @@ export function MissionController({
       setSelectedId(data.agent.id);
       setActionNotice({
         ok: true,
-        text: `Sub-agent "${data.agent.name}" created${autoStart ? ' and started in background' : ''}.`,
+        text: `Sub-agent "${data.agent.name}" launched${autoStart ? ' in background' : ''}.`,
       });
       await fetchMissions(true);
     } catch (err) {
@@ -359,6 +533,7 @@ export function MissionController({
     action: 'start' | 'pause' | 'resume' | 'step' | 'complete' | 'reset' | 'update_discord',
     extraBody?: {
       discordWebhookUrl?: string;
+      discordChannelId?: string;
       discordChannelLabel?: string;
       discordMentionUserId?: string;
     }
@@ -404,10 +579,10 @@ export function MissionController({
       if (!res.ok || !data.ok) {
         setActionNotice({
           ok: false,
-          text: data.error || 'Discord webhook not configured or failed.',
+          text: data.error || 'Connect Discord Bot + Channel or set a Webhook URL first.',
         });
       } else {
-        setActionNotice({ ok: true, text: 'Sent status update to Discord webhook.' });
+        setActionNotice({ ok: true, text: 'Posted live sub-agent update to Discord.' });
         await fetchMissions(true);
       }
     } catch (err) {
@@ -464,8 +639,8 @@ export function MissionController({
         setActionNotice({
           ok: true,
           text: data.discordSynced
-            ? 'Input delivered, synced to Discord, and next step executed.'
-            : 'Input delivered to sub-agent.',
+            ? 'Sent to sub-agent and mirrored to Discord.'
+            : 'Delivered to sub-agent.',
         });
         await fetchMissions(true);
       }
@@ -489,8 +664,8 @@ export function MissionController({
         ok: true,
         text:
           data.steppedIds && data.steppedIds.length > 0
-            ? `Executed background step for ${data.steppedIds.length} due sub-agent(s).`
-            : 'Checked background queue — no sub-agents due right now.',
+            ? `Executed background step for ${data.steppedIds.length} sub-agent(s).`
+            : 'Background queue checked.',
       });
     } finally {
       setTicking(false);
@@ -503,110 +678,84 @@ export function MissionController({
     window.setTimeout(() => setCopiedId(null), 1800);
   }
 
-  const originUrl = typeof window !== 'undefined' ? window.location.origin : 'https://your-app.vercel.app';
-
-  const pythonRelaySnippet = `import os, discord, requests
-
-GATEWAY_URL = "${originUrl}/api/discord/chat"
-intents = discord.Intents.default()
-intents.message_content = True
-client = discord.Client(intents=intents)
-
-@client.event
-async def on_message(message):
-    if message.author == client.user:
-        return
-    txt = message.content.strip()
-    is_reply = txt.lower().startswith("!reply") or txt.lower().startswith("input:")
-    is_ping = client.user in message.mentions
-    if is_reply or is_ping:
-        clean = txt.replace(f"<@{client.user.id}>", "").strip()
-        async with message.channel.typing():
-            res = requests.post(
-                GATEWAY_URL,
-                json={"message": clean, "user": str(message.author), "webhookUrl": os.getenv("DISCORD_WEBHOOK_URL", "")},
-                timeout=35,
-            ).json()
-        await message.reply((res.get("text") or res.get("error") or "Delivered to sub-agent.")[:1900])
-
-client.run(os.environ["DISCORD_BOT_TOKEN"])`;
-
-  const nodeRelaySnippet = `import { Client, GatewayIntentBits } from 'discord.js';
-
-const GATEWAY_URL = '${originUrl}/api/discord/chat';
-const client = new Client({
-  intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent],
-});
-
-client.on('messageCreate', async (msg) => {
-  if (msg.author.bot) return;
-  const txt = msg.content.trim();
-  const isReply = /^!reply\\b|^input:/i.test(txt);
-  const isPing = msg.mentions.has(client.user);
-  if (!isReply && !isPing) return;
-
-  const clean = txt.replace(new RegExp(\`<@!?\${client.user.id}>\`, 'g'), '').trim();
-  const r = await fetch(GATEWAY_URL, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      message: clean,
-      user: msg.author.username,
-      webhookUrl: process.env.DISCORD_WEBHOOK_URL || '',
-    }),
-  });
-  const data = await r.json();
-  await msg.reply(String(data.text || data.error || 'Delivered to sub-agent.').slice(0, 1900));
-});
-
-client.login(process.env.DISCORD_BOT_TOKEN);`;
+  const discordGatewayLabel =
+    discordBridge.gatewayStatus === 'connected'
+      ? `Live Gateway · @${discordBridge.botUsername || 'bot'}`
+      : discordBridge.connected
+      ? `Bot REST Sync · @${discordBridge.botUsername || 'bot'}`
+      : 'Discord Bot Not Connected';
 
   return (
     <div className="space-y-6">
       {/* Top Bar */}
       <div className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
         <div className="space-y-1">
-          <div className="flex items-center gap-2.5">
+          <div className="flex flex-wrap items-center gap-2.5">
             <h1 className="text-xl font-bold tracking-tight text-slate-900">
-              Mission Controller
+              Mission Control
             </h1>
-            <span className="text-xs text-slate-400" aria-hidden="true">
+            <span className="text-xs text-slate-300" aria-hidden="true">
               ·
             </span>
-            <span className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600">
+            <span className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700">
               <span
                 className={`w-2 h-2 rounded-full ${
-                  serverRunnerActive ? 'bg-emerald-500' : 'bg-sky-500'
+                  discordBridge.gatewayStatus === 'connected'
+                    ? 'bg-emerald-500 animate-pulse'
+                    : discordBridge.connected
+                    ? 'bg-sky-500'
+                    : 'bg-amber-500'
                 }`}
               />
-              {serverRunnerActive ? 'Background Server Loop Active' : 'Vercel Auto-Tick Bridge'}
+              {discordGatewayLabel}
             </span>
+            {discordBridge.defaultChannelName && (
+              <>
+                <span className="text-xs text-slate-300" aria-hidden="true">
+                  ·
+                </span>
+                <span className="text-xs font-mono text-slate-600">
+                  {discordBridge.defaultChannelName}
+                </span>
+              </>
+            )}
           </div>
           <p className="text-sm text-slate-600">
-            Spawn autonomous sub-agents that run in the background, stream updates to Discord, and pause directly for your input.
+            Spawn background sub-agents connected directly to your Discord channel — type in either Discord or Mission Control as one live conversation.
           </p>
           <p className="text-xs text-slate-500 font-mono tabular-nums pt-0.5">
-            {summary.total} sub-agents · {summary.running} running · {summary.waitingInput} waiting for input · {summary.discordLinked} Discord-linked
+            {summary.total} sub-agents · {summary.running} running · {summary.waitingInput} waiting input · {serverRunnerActive ? 'background server loop active' : 'vercel auto-tick active'}
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+          {discordBridge.hasBotToken && (
+            <button
+              type="button"
+              onClick={() => void handleSyncDiscordNow()}
+              disabled={syncingDiscord}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 disabled:opacity-60 transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${syncingDiscord ? 'animate-spin' : ''}`} />
+              {syncingDiscord ? 'Syncing Discord...' : 'Sync Discord'}
+            </button>
+          )}
           <button
             type="button"
             onClick={() => void handleManualTick()}
             disabled={ticking}
             className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 disabled:opacity-60 transition-colors cursor-pointer whitespace-nowrap"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${ticking ? 'animate-spin' : ''}`} />
+            <StepForward className="w-3.5 h-3.5" />
             {ticking ? 'Ticking...' : 'Run Tick'}
           </button>
           <button
             type="button"
-            onClick={() => setShowDiscordRelay((v) => !v)}
+            onClick={() => setShowDiscordSetup((v) => !v)}
             className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 transition-colors cursor-pointer whitespace-nowrap"
           >
             <Radio className="w-3.5 h-3.5 text-indigo-600" />
-            Discord Reply Bridge
+            Discord Bridge
           </button>
           <button
             type="button"
@@ -618,6 +767,22 @@ client.login(process.env.DISCORD_BOT_TOKEN);`;
           </button>
         </div>
       </div>
+
+      {/* Warning if Discord rejected Message Content Intent or Gateway */}
+      {(discordBridge.gatewayError || discordBridge.messageContentWarning) && (
+        <div className="bg-amber-50/80 border border-amber-200 rounded-xl px-4 py-3 flex items-start gap-2.5 text-xs text-amber-900">
+          <AlertTriangle className="w-4 h-4 text-amber-700 mt-0.5 shrink-0" />
+          <div className="space-y-0.5">
+            <p className="font-semibold">
+              {discordBridge.gatewayError ||
+                'Discord returned an empty message body.'}
+            </p>
+            <p className="text-amber-800">
+              In Discord Developer Portal → your App → Bot → Privileged Gateway Intents, toggle ON <strong>Message Content Intent</strong> so text typed in Discord is readable by the bot.
+            </p>
+          </div>
+        </div>
+      )}
 
       {actionNotice && (
         <div
@@ -638,72 +803,108 @@ client.login(process.env.DISCORD_BOT_TOKEN);`;
         </div>
       )}
 
-      {/* Collapsible Two-Way Discord Bot Bridge */}
-      {showDiscordRelay && (
-        <div className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 space-y-4">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+      {/* Built-In Discord Bot Two-Way Bridge Configuration */}
+      {showDiscordSetup && (
+        <form
+          onSubmit={(e) => void handleConnectDiscordBot(e)}
+          className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 space-y-4"
+        >
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 pb-4">
             <div>
-              <h2 className="text-sm font-semibold text-slate-900">
-                Two-Way Discord Reply Relay
+              <h2 className="text-base font-semibold text-slate-900">
+                Built-In Discord Two-Way Connection
               </h2>
               <p className="text-xs text-slate-600 mt-0.5">
-                Sub-agents push outputs and questions via Discord Webhooks immediately. To reply back directly from a Discord channel using{' '}
-                <code className="font-mono text-slate-800">!reply &lt;agentId&gt; &lt;message&gt;</code> or{' '}
-                <code className="font-mono text-slate-800">input: &lt;message&gt;</code>, run this lightweight listener pointing to{' '}
-                <code className="font-mono text-slate-800">/api/discord/chat</code>.
+                Connect your Discord Bot Token so this server reads messages directly from your Discord channel (no separate bot script required). Tip: enable <strong>Message Content Intent</strong> on your bot in Discord Developer Portal.
               </p>
             </div>
-            <div className="flex items-center gap-2 shrink-0">
-              <button
-                type="button"
-                onClick={() => setRelayLang('python')}
-                className={`px-3 py-1.5 text-xs font-medium rounded-lg border cursor-pointer ${
-                  relayLang === 'python'
-                    ? 'bg-slate-900 text-white border-slate-900'
-                    : 'bg-white text-slate-600 border-slate-300 hover:bg-slate-50'
-                }`}
-              >
-                Python
-              </button>
-              <button
-                type="button"
-                onClick={() => setRelayLang('node')}
-                className={`px-3 py-1.5 text-xs font-medium rounded-lg border cursor-pointer ${
-                  relayLang === 'node'
-                    ? 'bg-slate-900 text-white border-slate-900'
-                    : 'bg-white text-slate-600 border-slate-300 hover:bg-slate-50'
-                }`}
-              >
-                Node.js
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  handleCopy(
-                    relayLang === 'python' ? pythonRelaySnippet : nodeRelaySnippet,
-                    'relay'
-                  )
-                }
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
-              >
-                {copiedId === 'relay' ? (
-                  <>
-                    <Check className="w-3.5 h-3.5 text-emerald-600" />
-                    Copied
-                  </>
-                ) : (
-                  <>
-                    <Copy className="w-3.5 h-3.5" />
-                    Copy
-                  </>
-                )}
-              </button>
-            </div>
+            {discordBridge.hasBotToken && (
+              <div className="flex items-center gap-3 shrink-0">
+                <span className="text-xs font-mono text-slate-600">
+                  Token: {discordBridge.tokenMasked}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void handleDisconnectDiscordBot()}
+                  disabled={connectingBridge}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium rounded-lg border border-red-200 text-red-700 hover:bg-red-50 cursor-pointer"
+                >
+                  <Unplug className="w-3.5 h-3.5" />
+                  Disconnect
+                </button>
+              </div>
+            )}
           </div>
-          <pre className="p-4 rounded-lg bg-slate-950 text-slate-100 text-xs font-mono overflow-x-auto leading-relaxed">
-            {relayLang === 'python' ? pythonRelaySnippet : nodeRelaySnippet}
-          </pre>
-        </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            <label className="block space-y-1.5">
+              <span className="text-xs font-medium text-slate-700">
+                Discord Bot Token {discordBridge.hasBotToken ? '(leave blank to keep current)' : ''}
+              </span>
+              <input
+                type="password"
+                value={botTokenInput}
+                onChange={(e) => setBotTokenInput(e.target.value)}
+                placeholder={discordBridge.hasBotToken ? discordBridge.tokenMasked : 'Paste Discord Bot Token...'}
+                className="w-full px-3 py-2 text-xs font-mono border border-slate-300 rounded-lg bg-white text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900/15"
+              />
+            </label>
+
+            <label className="block space-y-1.5">
+              <span className="text-xs font-medium text-slate-700">
+                Target Discord Channel
+              </span>
+              {discordBridge.availableChannels.length > 0 ? (
+                <select
+                  value={selectedBridgeChannelId}
+                  onChange={(e) => setSelectedBridgeChannelId(e.target.value)}
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900/15"
+                >
+                  {discordBridge.availableChannels.map((ch) => (
+                    <option key={ch.id} value={ch.id}>
+                      {ch.guildName} · #{ch.name}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <input
+                  type="text"
+                  value={selectedBridgeChannelId}
+                  onChange={(e) => setSelectedBridgeChannelId(e.target.value)}
+                  placeholder="Channel ID (or Connect token first to auto-list)"
+                  className="w-full px-3 py-2 text-xs font-mono border border-slate-300 rounded-lg bg-white text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900/15"
+                />
+              )}
+            </label>
+
+            <label className="block space-y-1.5">
+              <span className="text-xs font-medium text-slate-700">
+                Fallback Webhook URL (optional)
+              </span>
+              <input
+                type="url"
+                value={bridgeWebhookInput}
+                onChange={(e) => setBridgeWebhookInput(e.target.value)}
+                placeholder="https://discord.com/api/webhooks/..."
+                className="w-full px-3 py-2 text-xs font-mono border border-slate-300 rounded-lg bg-white text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900/15"
+              />
+            </label>
+          </div>
+
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
+            <p className="text-xs text-slate-500">
+              In Discord, just type normally in the linked channel to message the active sub-agent, use Discord&apos;s Reply button on any bot post, or type <code className="font-mono text-slate-700">!spawn &lt;task&gt;</code> to launch a new sub-agent directly from Discord.
+            </p>
+            <button
+              type="submit"
+              disabled={connectingBridge}
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-slate-900 text-white hover:bg-slate-800 disabled:opacity-60 cursor-pointer shrink-0"
+            >
+              <Link2 className="w-3.5 h-3.5" />
+              {connectingBridge ? 'Connecting...' : 'Connect & Fetch Channels'}
+            </button>
+          </div>
+        </form>
       )}
 
       {/* Create Sub-Agent Form */}
@@ -715,10 +916,10 @@ client.login(process.env.DISCORD_BOT_TOKEN);`;
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 pb-4">
             <div>
               <h2 className="text-base font-semibold text-slate-900">
-                Launch Background Sub-Agent
+                Spawn Background Sub-Agent
               </h2>
               <p className="text-xs text-slate-500 mt-0.5">
-                Configure role, autonomous run interval, human-input checkpoints, and Discord channel alerts.
+                Runs in the background and shares a live two-way conversation across Mission Control and Discord.
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-1.5">
@@ -753,7 +954,7 @@ client.login(process.env.DISCORD_BOT_TOKEN);`;
                 type="text"
                 value={roleInput}
                 onChange={(e) => setRoleInput(e.target.value)}
-                placeholder="e.g. Gateway Ops Analyst"
+                placeholder="e.g. Background Sub-Agent"
                 className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900/15"
               />
             </label>
@@ -761,13 +962,13 @@ client.login(process.env.DISCORD_BOT_TOKEN);`;
 
           <label className="block space-y-1.5">
             <span className="text-xs font-medium text-slate-700">
-              Mission Objective <span className="text-red-600">*</span>
+              Objective <span className="text-red-600">*</span>
             </span>
             <textarea
               rows={3}
               value={objectiveInput}
               onChange={(e) => setObjectiveInput(e.target.value)}
-              placeholder="Describe what this sub-agent should investigate, monitor, or build in the background and when it should ask you for input..."
+              placeholder="What should this sub-agent work on in the background?"
               className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900/15"
             />
           </label>
@@ -819,45 +1020,59 @@ client.login(process.env.DISCORD_BOT_TOKEN);`;
             </label>
 
             <label className="block space-y-1.5">
-              <span className="text-xs font-medium text-slate-700">Human Input Cadence</span>
+              <span className="text-xs font-medium text-slate-700">Interaction Style</span>
               <select
                 value={inputMode}
                 onChange={(e) => setInputMode(e.target.value as MissionInputMode)}
                 className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900/15"
               >
-                <option value="auto">Ask when input needed</option>
-                <option value="every_step">Ask after every step</option>
-                <option value="autonomous">Autonomous until done</option>
+                <option value="auto">Work & ask only if needed</option>
+                <option value="every_step">Check in after every step</option>
+                <option value="autonomous">Fully autonomous until done</option>
               </select>
             </label>
           </div>
 
           <div className="pt-2 border-t border-slate-100 grid grid-cols-1 md:grid-cols-3 gap-4">
-            <label className="block space-y-1.5 md:col-span-1">
-              <span className="text-xs font-medium text-slate-700">Discord Channel Label</span>
-              <input
-                type="text"
-                value={discordChannelLabel}
-                onChange={(e) => setDiscordChannelLabel(e.target.value)}
-                placeholder="#mission-ops"
-                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900/15"
-              />
+            <label className="block space-y-1.5">
+              <span className="text-xs font-medium text-slate-700">Discord Channel</span>
+              {discordBridge.availableChannels.length > 0 ? (
+                <select
+                  value={agentChannelId || discordBridge.defaultChannelId}
+                  onChange={(e) => setAgentChannelId(e.target.value)}
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900/15"
+                >
+                  {discordBridge.availableChannels.map((ch) => (
+                    <option key={ch.id} value={ch.id}>
+                      {ch.guildName} · #{ch.name}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <input
+                  type="text"
+                  value={discordChannelLabel}
+                  onChange={(e) => setDiscordChannelLabel(e.target.value)}
+                  placeholder="#mission-ops"
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900/15"
+                />
+              )}
             </label>
 
-            <label className="block space-y-1.5 md:col-span-1">
+            <label className="block space-y-1.5">
               <span className="text-xs font-medium text-slate-700">
-                Discord Webhook URL (optional)
+                Webhook Fallback (if no Bot Token)
               </span>
               <input
                 type="url"
                 value={discordWebhookUrl}
                 onChange={(e) => setDiscordWebhookUrl(e.target.value)}
                 placeholder="https://discord.com/api/webhooks/..."
-                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white text-slate-900 font-mono text-xs focus:outline-none focus:ring-2 focus:ring-slate-900/15"
+                className="w-full px-3 py-2 text-xs font-mono border border-slate-300 rounded-lg bg-white text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900/15"
               />
             </label>
 
-            <label className="block space-y-1.5 md:col-span-1">
+            <label className="block space-y-1.5">
               <span className="text-xs font-medium text-slate-700">
                 Discord User ID to @mention (optional)
               </span>
@@ -866,14 +1081,12 @@ client.login(process.env.DISCORD_BOT_TOKEN);`;
                 value={discordMentionUserId}
                 onChange={(e) => setDiscordMentionUserId(e.target.value)}
                 placeholder="e.g. 123456789012345678"
-                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white text-slate-900 font-mono text-xs focus:outline-none focus:ring-2 focus:ring-slate-900/15"
+                className="w-full px-3 py-2 text-xs font-mono border border-slate-300 rounded-lg bg-white text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900/15"
               />
             </label>
           </div>
 
-          {formError && (
-            <p className="text-xs text-red-700 font-medium">{formError}</p>
-          )}
+          {formError && <p className="text-xs text-red-700 font-medium">{formError}</p>}
 
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-2">
             <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
@@ -883,7 +1096,7 @@ client.login(process.env.DISCORD_BOT_TOKEN);`;
                 onChange={(e) => setAutoStart(e.target.checked)}
                 className="rounded border-slate-300 text-slate-900 focus:ring-slate-900"
               />
-              Start running step 1 in background immediately after creation
+              Start running immediately in background
             </label>
 
             <div className="flex items-center gap-2.5">
@@ -900,7 +1113,7 @@ client.login(process.env.DISCORD_BOT_TOKEN);`;
                 className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-slate-900 text-white hover:bg-slate-800 disabled:opacity-60 cursor-pointer"
               >
                 <Play className="w-3.5 h-3.5" />
-                {creating ? 'Launching...' : 'Launch Sub-Agent'}
+                {creating ? 'Spawning...' : 'Launch Sub-Agent'}
               </button>
             </div>
           </div>
@@ -909,102 +1122,147 @@ client.login(process.env.DISCORD_BOT_TOKEN);`;
 
       {/* Main Split Workspace */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        {/* Left Rail: Sub-Agent Roster */}
-        <section className="lg:col-span-4 bg-white border border-slate-200 rounded-xl overflow-hidden">
-          <div className="p-4 border-b border-slate-200 space-y-3">
-            <div className="flex items-center justify-between">
-              <h2 className="text-sm font-semibold text-slate-900">Sub-Agents</h2>
-              <span className="text-xs font-mono tabular-nums text-slate-500">
-                {filteredAgents.length} shown
-              </span>
-            </div>
-            <div className="flex flex-wrap gap-1.5">
-              {(
-                [
-                  { id: 'all', label: 'All' },
-                  { id: 'running', label: 'Running' },
-                  { id: 'waiting_input', label: 'Needs Input' },
-                  { id: 'paused', label: 'Paused' },
-                ] as const
-              ).map((tab) => (
-                <button
-                  key={tab.id}
-                  type="button"
-                  onClick={() => setStatusFilter(tab.id)}
-                  className={`px-2.5 py-1 text-xs font-medium rounded-md cursor-pointer transition-colors ${
-                    statusFilter === tab.id
-                      ? 'bg-slate-900 text-white'
-                      : 'text-slate-600 hover:bg-slate-100'
-                  }`}
-                >
-                  {tab.label}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          {loading ? (
-            <div className="p-8 text-center text-xs text-slate-500">
-              Loading sub-agents...
-            </div>
-          ) : filteredAgents.length === 0 ? (
-            <div className="p-8 text-center space-y-3">
-              <Bot className="w-8 h-8 text-slate-300 mx-auto" />
-              <div className="space-y-1">
-                <p className="text-sm font-medium text-slate-800">No sub-agents yet</p>
-                <p className="text-xs text-slate-500">
-                  Launch a background sub-agent to execute multi-step tasks and ping Discord whenever it needs your input.
-                </p>
+        {/* Left Rail: Sub-Agent Roster + Live Discord Channel Feed */}
+        <div className="lg:col-span-4 space-y-6">
+          <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+            <div className="p-4 border-b border-slate-200 space-y-3">
+              <div className="flex items-center justify-between">
+                <h2 className="text-sm font-semibold text-slate-900">Sub-Agents</h2>
+                <span className="text-xs font-mono tabular-nums text-slate-500">
+                  {filteredAgents.length} active
+                </span>
               </div>
-              {!showCreateForm && (
-                <button
-                  type="button"
-                  onClick={() => setShowCreateForm(true)}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg bg-slate-900 text-white hover:bg-slate-800 cursor-pointer"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  Create First Sub-Agent
-                </button>
-              )}
-            </div>
-          ) : (
-            <div className="divide-y divide-slate-100 max-h-[680px] overflow-y-auto">
-              {filteredAgents.map((agent) => {
-                const isSelected = agent.id === selectedAgent?.id;
-                const meta = STATUS_META[agent.status] || STATUS_META.idle;
-                return (
+              <div className="flex flex-wrap gap-1.5">
+                {(
+                  [
+                    { id: 'all', label: 'All' },
+                    { id: 'running', label: 'Running' },
+                    { id: 'waiting_input', label: 'Waiting Input' },
+                    { id: 'paused', label: 'Paused' },
+                  ] as const
+                ).map((tab) => (
                   <button
-                    key={agent.id}
+                    key={tab.id}
                     type="button"
-                    onClick={() => setSelectedId(agent.id)}
-                    className={`w-full text-left p-4 transition-colors cursor-pointer space-y-1.5 ${
-                      isSelected ? 'bg-slate-100/90' : 'hover:bg-slate-50'
+                    onClick={() => setStatusFilter(tab.id)}
+                    className={`px-2.5 py-1 text-xs font-medium rounded-md cursor-pointer transition-colors ${
+                      statusFilter === tab.id
+                        ? 'bg-slate-900 text-white'
+                        : 'text-slate-600 hover:bg-slate-100'
                     }`}
                   >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-sm font-semibold text-slate-900 truncate">
-                        {agent.name}
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {loading ? (
+              <div className="p-8 text-center text-xs text-slate-500">
+                Loading sub-agents...
+              </div>
+            ) : filteredAgents.length === 0 ? (
+              <div className="p-8 text-center space-y-3">
+                <Bot className="w-8 h-8 text-slate-300 mx-auto" />
+                <div className="space-y-1">
+                  <p className="text-sm font-medium text-slate-800">No sub-agents running</p>
+                  <p className="text-xs text-slate-500">
+                    Create one here or type <code className="font-mono">!spawn &lt;task&gt;</code> in your connected Discord channel.
+                  </p>
+                </div>
+                {!showCreateForm && (
+                  <button
+                    type="button"
+                    onClick={() => setShowCreateForm(true)}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg bg-slate-900 text-white hover:bg-slate-800 cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    Spawn Sub-Agent
+                  </button>
+                )}
+              </div>
+            ) : (
+              <div className="divide-y divide-slate-100 max-h-[460px] overflow-y-auto">
+                {filteredAgents.map((agent) => {
+                  const isSelected = agent.id === selectedAgent?.id;
+                  const meta = STATUS_META[agent.status] || STATUS_META.idle;
+                  return (
+                    <button
+                      key={agent.id}
+                      type="button"
+                      onClick={() => setSelectedId(agent.id)}
+                      className={`w-full text-left p-4 transition-colors cursor-pointer space-y-1.5 ${
+                        isSelected ? 'bg-slate-100/90' : 'hover:bg-slate-50'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-sm font-semibold text-slate-900 truncate">
+                          {agent.name}
+                        </span>
+                        <span
+                          className={`inline-flex items-center gap-1.5 text-xs font-medium shrink-0 ${meta.textClass}`}
+                        >
+                          <span className={`w-2 h-2 rounded-full ${meta.dotClass}`} />
+                          {meta.label}
+                        </span>
+                      </div>
+                      <p className="text-xs text-slate-600 truncate">{agent.role}</p>
+                      <p className="text-xs text-slate-500 font-mono tabular-nums truncate">
+                        Step {agent.stepCount}/{agent.maxSteps} · {agent.discordChannelLabel || '#unlinked'} · {agent.modelId.split('/').pop()}
+                      </p>
+                      {agent.status === 'waiting_input' && agent.pendingQuestion && (
+                        <p className="text-xs text-amber-800 bg-amber-50/80 px-2.5 py-1.5 rounded-md line-clamp-2">
+                          Asking: {agent.pendingQuestion.question}
+                        </p>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+
+          {/* Live Discord Channel Activity Stream */}
+          <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+            <div className="p-4 border-b border-slate-200 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Radio className="w-4 h-4 text-indigo-600" />
+                <h2 className="text-sm font-semibold text-slate-900">Discord Channel Stream</h2>
+              </div>
+              <span className="text-xs font-mono text-slate-500">
+                {discordBridge.lastInboundAt ? formatTime(discordBridge.lastInboundAt) : 'Idle'}
+              </span>
+            </div>
+            {discordBridge.recentChannelFeed.length === 0 ? (
+              <div className="p-5 text-xs text-slate-500 leading-relaxed">
+                {discordBridge.connected
+                  ? `Listening on ${discordBridge.defaultChannelName || 'your Discord channel'}. Any message typed there appears here immediately and routes to the active sub-agent.`
+                  : 'Connect your Discord Bot Token above to stream messages typed in Discord directly into Mission Control.'}
+              </div>
+            ) : (
+              <div className="divide-y divide-slate-100 max-h-[260px] overflow-y-auto">
+                {[...discordBridge.recentChannelFeed].reverse().map((item) => (
+                  <div key={item.id} className="px-4 py-3 space-y-1">
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <span className="font-semibold text-slate-800 truncate">
+                        {item.author}
                       </span>
-                      <span className={`inline-flex items-center gap-1.5 text-xs font-medium shrink-0 ${meta.textClass}`}>
-                        <span className={`w-2 h-2 rounded-full ${meta.dotClass}`} />
-                        {meta.label}
+                      <span className="font-mono text-slate-400 tabular-nums shrink-0">
+                        {formatTime(item.timestamp)}
                       </span>
                     </div>
-                    <p className="text-xs text-slate-600 truncate">{agent.role}</p>
-                    <p className="text-xs text-slate-500 font-mono tabular-nums truncate">
-                      Step {agent.stepCount}/{agent.maxSteps} · {agent.discordWebhookUrl ? agent.discordChannelLabel : 'No Discord'} · {agent.modelId.split('/').pop()}
-                    </p>
-                    {agent.status === 'waiting_input' && agent.pendingQuestion && (
-                      <p className="text-xs text-amber-800 bg-amber-50/80 px-2.5 py-1.5 rounded-md line-clamp-2">
-                        Awaiting reply: {agent.pendingQuestion.question}
+                    <p className="text-xs text-slate-700 break-words">{item.content}</p>
+                    {item.routedAgentName && (
+                      <p className="text-[11px] text-indigo-700 font-medium">
+                        Routed to {item.routedAgentName}
                       </p>
                     )}
-                  </button>
-                );
-              })}
-            </div>
-          )}
-        </section>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+        </div>
 
         {/* Right Detail Console */}
         <section className="lg:col-span-8 bg-white border border-slate-200 rounded-xl overflow-hidden flex flex-col">
@@ -1015,7 +1273,7 @@ client.login(process.env.DISCORD_BOT_TOKEN);`;
                 Select or launch a background sub-agent
               </p>
               <p className="text-xs text-slate-500 max-w-md mx-auto">
-                Each sub-agent runs autonomously on its configured cadence, posts progress and questions to your Discord webhook, and accepts replies directly from here or Discord.
+                Your sub-agent works autonomously in the background, posts updates and questions to Discord, and responds seamlessly whether you reply from Mission Control or Discord.
               </p>
               {onNavigateTab && (
                 <button
@@ -1037,7 +1295,7 @@ client.login(process.env.DISCORD_BOT_TOKEN);`;
                       <h2 className="text-lg font-bold text-slate-900 truncate">
                         {selectedAgent.name}
                       </h2>
-                      <span className="text-xs text-slate-400">·</span>
+                      <span className="text-xs text-slate-300">·</span>
                       <span
                         className={`inline-flex items-center gap-1.5 text-xs font-medium ${
                           (STATUS_META[selectedAgent.status] || STATUS_META.idle).textClass
@@ -1052,15 +1310,19 @@ client.login(process.env.DISCORD_BOT_TOKEN);`;
                       </span>
                     </div>
                     <p className="text-xs text-slate-600">
-                      {selectedAgent.role} · ID{' '}
+                      {selectedAgent.role} ·{' '}
                       <button
                         type="button"
                         onClick={() => handleCopy(selectedAgent.id, 'agentId')}
-                        className="font-mono text-slate-800 hover:underline cursor-pointer"
-                        title="Copy Sub-Agent ID for Discord !reply command"
+                        className="font-mono text-slate-800 hover:underline cursor-pointer inline-flex items-center gap-1"
+                        title="Copy Sub-Agent ID"
                       >
                         {selectedAgent.id}
-                        {copiedId === 'agentId' ? ' (copied)' : ''}
+                        {copiedId === 'agentId' ? (
+                          <Check className="w-3 h-3 text-emerald-600" />
+                        ) : (
+                          <Copy className="w-3 h-3 text-slate-400" />
+                        )}
                       </button>
                     </p>
                     <p className="text-sm text-slate-700 pt-1 leading-relaxed">
@@ -1072,19 +1334,21 @@ client.login(process.env.DISCORD_BOT_TOKEN);`;
                 {/* Metadata line (unboxed) */}
                 <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500 font-mono tabular-nums">
                   <span>
-                    Model: {selectedAgent.providerId}/{selectedAgent.modelId}
+                    {selectedAgent.providerId}/{selectedAgent.modelId}
                   </span>
                   <span aria-hidden="true">·</span>
                   <span>
-                    Steps: {selectedAgent.stepCount}/{selectedAgent.maxSteps}
+                    Step {selectedAgent.stepCount}/{selectedAgent.maxSteps}
                   </span>
                   <span aria-hidden="true">·</span>
                   <span>Every {selectedAgent.intervalSec}s</span>
                   <span aria-hidden="true">·</span>
                   <span>
                     Discord:{' '}
-                    {selectedAgent.discordWebhookUrl
-                      ? `${selectedAgent.discordChannelLabel} (Linked)`
+                    {selectedAgent.discordChannelId || discordBridge.defaultChannelId
+                      ? `${selectedAgent.discordChannelLabel} (Bot Two-Way)`
+                      : selectedAgent.discordWebhookUrl
+                      ? `${selectedAgent.discordChannelLabel} (Webhook Outbound)`
                       : 'Not linked'}
                   </span>
                   <span aria-hidden="true">·</span>
@@ -1100,7 +1364,7 @@ client.login(process.env.DISCORD_BOT_TOKEN);`;
                     className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium rounded-lg bg-slate-900 text-white hover:bg-slate-800 disabled:opacity-60 cursor-pointer"
                   >
                     <StepForward className="w-3.5 h-3.5" />
-                    {busyAction === 'step' ? 'Running Step...' : 'Run Step Now'}
+                    {busyAction === 'step' ? 'Running...' : 'Run Step'}
                   </button>
 
                   {selectedAgent.status === 'running' ? (
@@ -1132,7 +1396,7 @@ client.login(process.env.DISCORD_BOT_TOKEN);`;
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 disabled:opacity-60 cursor-pointer"
                   >
                     <Send className="w-3.5 h-3.5 text-indigo-600" />
-                    Ping Discord
+                    Post to Discord
                   </button>
 
                   <button
@@ -1141,7 +1405,7 @@ client.login(process.env.DISCORD_BOT_TOKEN);`;
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
                   >
                     <Link2 className="w-3.5 h-3.5" />
-                    Discord Link
+                    Channel Link
                     {editingDiscord ? (
                       <ChevronUp className="w-3 h-3" />
                     ) : (
@@ -1186,23 +1450,42 @@ client.login(process.env.DISCORD_BOT_TOKEN);`;
                 {editingDiscord && (
                   <div className="pt-4 border-t border-slate-100 grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
                     <label className="block space-y-1">
-                      <span className="text-xs font-medium text-slate-700">Discord Webhook URL</span>
+                      <span className="text-xs font-medium text-slate-700">
+                        Discord Channel
+                      </span>
+                      {discordBridge.availableChannels.length > 0 ? (
+                        <select
+                          value={editChannelId}
+                          onChange={(e) => setEditChannelId(e.target.value)}
+                          className="w-full px-3 py-1.5 text-xs border border-slate-300 rounded-lg bg-white text-slate-900"
+                        >
+                          <option value="">Use default channel</option>
+                          {discordBridge.availableChannels.map((ch) => (
+                            <option key={ch.id} value={ch.id}>
+                              {ch.guildName} · #{ch.name}
+                            </option>
+                          ))}
+                        </select>
+                      ) : (
+                        <input
+                          type="text"
+                          value={editChannelLabel}
+                          onChange={(e) => setEditChannelLabel(e.target.value)}
+                          placeholder="#mission-ops"
+                          className="w-full px-3 py-1.5 text-xs border border-slate-300 rounded-lg bg-white text-slate-900"
+                        />
+                      )}
+                    </label>
+                    <label className="block space-y-1">
+                      <span className="text-xs font-medium text-slate-700">
+                        Webhook URL (optional fallback)
+                      </span>
                       <input
                         type="url"
                         value={editWebhookUrl}
                         onChange={(e) => setEditWebhookUrl(e.target.value)}
                         placeholder="https://discord.com/api/webhooks/..."
                         className="w-full px-3 py-1.5 text-xs font-mono border border-slate-300 rounded-lg bg-white text-slate-900"
-                      />
-                    </label>
-                    <label className="block space-y-1">
-                      <span className="text-xs font-medium text-slate-700">Channel Label</span>
-                      <input
-                        type="text"
-                        value={editChannelLabel}
-                        onChange={(e) => setEditChannelLabel(e.target.value)}
-                        placeholder="#mission-ops"
-                        className="w-full px-3 py-1.5 text-xs border border-slate-300 rounded-lg bg-white text-slate-900"
                       />
                     </label>
                     <div className="flex items-end gap-2">
@@ -1221,6 +1504,7 @@ client.login(process.env.DISCORD_BOT_TOKEN);`;
                         disabled={busyAction !== null}
                         onClick={() =>
                           void runAgentAction(selectedAgent.id, 'update_discord', {
+                            discordChannelId: editChannelId,
                             discordWebhookUrl: editWebhookUrl,
                             discordChannelLabel: editChannelLabel,
                             discordMentionUserId: editMentionUserId,
@@ -1228,22 +1512,22 @@ client.login(process.env.DISCORD_BOT_TOKEN);`;
                         }
                         className="px-3.5 py-1.5 text-xs font-medium rounded-lg bg-slate-900 text-white hover:bg-slate-800 cursor-pointer shrink-0"
                       >
-                        Save Link
+                        Save
                       </button>
                     </div>
                   </div>
                 )}
               </div>
 
-              {/* Active Pending Question Banner (Sub-Agent Asking Operator for Input) */}
+              {/* Active Question Prompt */}
               {selectedAgent.status === 'waiting_input' && selectedAgent.pendingQuestion && (
                 <div className="px-5 sm:px-6 py-4 bg-amber-50/80 border-b border-amber-200 space-y-3">
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-xs font-semibold text-amber-900 uppercase tracking-wide">
-                      Sub-Agent Needs Your Input
+                      Waiting For Your Reply (Here or in Discord)
                     </span>
                     <span className="text-xs font-mono text-amber-700">
-                      Asked at {formatTime(selectedAgent.pendingQuestion.askedAt)}
+                      {formatTime(selectedAgent.pendingQuestion.askedAt)}
                     </span>
                   </div>
                   <p className="text-sm font-medium text-slate-900 leading-relaxed">
@@ -1267,8 +1551,8 @@ client.login(process.env.DISCORD_BOT_TOKEN);`;
                 </div>
               )}
 
-              {/* Direct Communication & Execution Thread */}
-              <div className="flex-1 max-h-[420px] min-h-[260px] overflow-y-auto divide-y divide-slate-100">
+              {/* Unified Conversation Thread */}
+              <div className="flex-1 max-h-[460px] min-h-[280px] overflow-y-auto divide-y divide-slate-100">
                 {selectedAgent.messages.map((msg) => {
                   const isUser = msg.sender === 'user';
                   const isDiscord = msg.sender === 'discord';
@@ -1279,6 +1563,8 @@ client.login(process.env.DISCORD_BOT_TOKEN);`;
                       className={`px-5 sm:px-6 py-4 space-y-1.5 ${
                         isUser
                           ? 'bg-slate-50/80'
+                          : isDiscord
+                          ? 'bg-indigo-50/35'
                           : isQuestion
                           ? 'bg-amber-50/40'
                           : 'bg-white'
@@ -1295,9 +1581,9 @@ client.login(process.env.DISCORD_BOT_TOKEN);`;
                           )}
                           <span>
                             {isUser
-                              ? 'You (Operator)'
+                              ? 'You (Mission Control)'
                               : isDiscord
-                              ? 'Discord Bridge'
+                              ? 'Discord Message'
                               : msg.sender === 'system'
                               ? 'Mission System'
                               : selectedAgent.name}
@@ -1342,11 +1628,7 @@ client.login(process.env.DISCORD_BOT_TOKEN);`;
                     type="text"
                     value={replyText}
                     onChange={(e) => setReplyText(e.target.value)}
-                    placeholder={
-                      selectedAgent.status === 'waiting_input'
-                        ? 'Answer the sub-agent question or send new instructions...'
-                        : 'Send direct guidance or input to this background sub-agent...'
-                    }
+                    placeholder="Send guidance or reply (mirrors to Discord & runs next step)..."
                     className="flex-1 px-3.5 py-2 text-sm border border-slate-300 rounded-lg bg-white text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900/15"
                   />
                   <button
@@ -1355,7 +1637,7 @@ client.login(process.env.DISCORD_BOT_TOKEN);`;
                     className="inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-slate-900 text-white hover:bg-slate-800 disabled:opacity-50 cursor-pointer shrink-0"
                   >
                     <Send className="w-3.5 h-3.5" />
-                    {sendingReply ? 'Sending...' : 'Send Input'}
+                    {sendingReply ? 'Sending...' : 'Send'}
                   </button>
                 </div>
 
@@ -1367,10 +1649,10 @@ client.login(process.env.DISCORD_BOT_TOKEN);`;
                       onChange={(e) => setTriggerNextStepOnReply(e.target.checked)}
                       className="rounded border-slate-300 text-slate-900"
                     />
-                    Run next background step immediately on send (and mirror to Discord)
+                    Run next step immediately & mirror reply to Discord
                   </label>
-                  <span className="font-mono text-slate-600 truncate">
-                    Discord reply: !reply {selectedAgent.id} &lt;message&gt;
+                  <span>
+                    Or simply type directly in {selectedAgent.discordChannelLabel || 'Discord'} to reply
                   </span>
                 </div>
               </form>
