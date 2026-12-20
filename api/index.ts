@@ -5139,6 +5139,16 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
       return;
     }
 
+    if (method === 'GET' && pathname === '/api/discord/interactions') {
+      sendJson(res, 200, {
+        ok: true,
+        endpoint: '/api/discord/interactions',
+        interactionsEndpointReady: Boolean((process.env.DISCORD_PUBLIC_KEY || '').trim()),
+        message: 'Discord Interactions Endpoint is online. Discord sends signed POST requests here (do not open this URL in a browser to test slash commands).',
+      });
+      return;
+    }
+
     if (method === 'POST' && pathname === '/api/discord/interactions') {
       const rawBody = await readRawTextBody(req);
       const sigRaw = req.headers['x-signature-ed25519'];
@@ -5706,63 +5716,6 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
       task.lastRunAt = new Date().toISOString();
       task.lastResult = `Manually executed at ${new Date().toLocaleTimeString()} — Status: Verified OK`;
       sendJson(res, 200, { ok: true, task });
-      return;
-    }
-
-    if (method === 'POST' && pathname === '/api/discord/interactions') {
-      const body = (await readJsonBody(req)) as {
-        type?: number;
-        data?: {
-          name?: string;
-          options?: Array<{ name: string; value: string }>;
-        };
-      };
-
-      if (body.type === 1) {
-        sendJson(res, 200, { type: 1 });
-        return;
-      }
-
-      if (body.type === 2) {
-        const cmdName = body.data?.name || 'ask';
-        const userArg = body.data?.options?.[0]?.value || 'Hello OpenClaw';
-
-        if (cmdName === 'imagine' || cmdName === 'video') {
-          const seed = Math.floor(Math.random() * 999999);
-          const encoded = encodeURIComponent(userArg);
-          const isVid = cmdName === 'video';
-          const mediaUrl = isVid
-            ? `https://image.pollinations.ai/prompt/${encoded}%20video%20animation?width=1024&height=576&model=flux&seed=${seed}&nologo=true`
-            : `https://image.pollinations.ai/prompt/${encoded}?width=1024&height=1024&model=flux&seed=${seed}&nologo=true`;
-
-          sendJson(res, 200, {
-            type: 4,
-            data: {
-              content: `🎨 **${isVid ? 'Video Animation' : 'Image Generated'}**: "${userArg}"\n${mediaUrl}`,
-              embeds: [
-                {
-                  title: isVid ? 'Video Motion Generated' : 'Image Generated',
-                  description: `Prompt: *"${userArg}"*`,
-                  color: isVid ? 0x9333ea : 0x06b6d4,
-                  image: { url: mediaUrl },
-                  footer: { text: 'OpenClaw · Free-Tier Zero-Cost Media' },
-                },
-              ],
-            },
-          });
-          return;
-        }
-
-        sendJson(res, 200, {
-          type: 4,
-          data: {
-            content: `💬 **OpenClaw (${activeRouting.primaryProvider}/${activeRouting.primaryModel})**:\nProcessing request: "${userArg}".`,
-          },
-        });
-        return;
-      }
-
-      sendJson(res, 200, { type: 1 });
       return;
     }
 
@@ -8099,6 +8052,12 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
     });
   }
 }
+
+export const config = {
+  api: {
+    bodyParser: false,
+  },
+};
 
 export default async function handler(req: ApiRequest, res: ServerResponse) {
   return handleApiRequest(req, res);
