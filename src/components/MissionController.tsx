@@ -48,6 +48,8 @@ interface MissionSummary {
 
 interface DiscordBridgePublic {
   hasBotToken: boolean;
+  envBotTokenSet: boolean;
+  envChannelIdSet: boolean;
   tokenMasked: string;
   connected: boolean;
   botUserId: string;
@@ -179,6 +181,8 @@ export function MissionController({
   const [serverRunnerActive, setServerRunnerActive] = useState(true);
   const [discordBridge, setDiscordBridge] = useState<DiscordBridgePublic>({
     hasBotToken: false,
+    envBotTokenSet: false,
+    envChannelIdSet: false,
     tokenMasked: '',
     connected: false,
     botUserId: '',
@@ -203,6 +207,7 @@ export function MissionController({
 
   // Discord Connection panel
   const [showDiscordSetup, setShowDiscordSetup] = useState(false);
+  const [overrideEnvToken, setOverrideEnvToken] = useState(false);
   const [botTokenInput, setBotTokenInput] = useState('');
   const [selectedBridgeChannelId, setSelectedBridgeChannelId] = useState('');
   const [bridgeWebhookInput, setBridgeWebhookInput] = useState(() => {
@@ -290,7 +295,12 @@ export function MissionController({
         }
         if (!initializedPanelRef.current) {
           initializedPanelRef.current = true;
-          if (!data.discordBridge.connected && !data.discordBridge.defaultWebhookUrl) {
+          if (
+            !data.discordBridge.hasBotToken &&
+            !data.discordBridge.envBotTokenSet &&
+            !data.discordBridge.connected &&
+            !data.discordBridge.defaultWebhookUrl
+          ) {
             setShowDiscordSetup(true);
           }
         }
@@ -724,7 +734,7 @@ export function MissionController({
             Spawn background sub-agents connected directly to your Discord channel — type in either Discord or Mission Control as one live conversation.
           </p>
           <p className="text-xs text-slate-500 font-mono tabular-nums pt-0.5">
-            {summary.total} sub-agents · {summary.running} running · {summary.waitingInput} waiting input · {serverRunnerActive ? 'background server loop active' : 'vercel auto-tick active'}
+            {summary.total} sub-agents · {summary.running} running · {summary.waitingInput} waiting input · {serverRunnerActive ? 'background server loop active' : 'vercel live sync (polls every 4s while open)'}
           </p>
         </div>
 
@@ -837,18 +847,35 @@ export function MissionController({
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-            <label className="block space-y-1.5">
-              <span className="text-xs font-medium text-slate-700">
-                Discord Bot Token {discordBridge.hasBotToken ? '(leave blank to keep current)' : ''}
-              </span>
-              <input
-                type="password"
-                value={botTokenInput}
-                onChange={(e) => setBotTokenInput(e.target.value)}
-                placeholder={discordBridge.hasBotToken ? discordBridge.tokenMasked : 'Paste Discord Bot Token...'}
-                className="w-full px-3 py-2 text-xs font-mono border border-slate-300 rounded-lg bg-white text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900/15"
-              />
-            </label>
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-medium text-slate-700">
+                  Discord Bot Token
+                </span>
+                {discordBridge.envBotTokenSet && !overrideEnvToken && (
+                  <button
+                    type="button"
+                    onClick={() => setOverrideEnvToken(true)}
+                    className="text-[11px] font-medium text-slate-600 underline hover:text-slate-900 cursor-pointer"
+                  >
+                    Override env
+                  </button>
+                )}
+              </div>
+              {discordBridge.envBotTokenSet && !overrideEnvToken ? (
+                <div className="px-3 py-2 text-xs rounded-lg border border-emerald-200 bg-emerald-50/70 text-emerald-900 font-mono">
+                  Using DISCORD_BOT_TOKEN env ({discordBridge.tokenMasked})
+                </div>
+              ) : (
+                <input
+                  type="password"
+                  value={botTokenInput}
+                  onChange={(e) => setBotTokenInput(e.target.value)}
+                  placeholder={discordBridge.hasBotToken ? discordBridge.tokenMasked : 'Paste Discord Bot Token...'}
+                  className="w-full px-3 py-2 text-xs font-mono border border-slate-300 rounded-lg bg-white text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900/15"
+                />
+              )}
+            </div>
 
             <label className="block space-y-1.5">
               <span className="text-xs font-medium text-slate-700">
@@ -871,7 +898,7 @@ export function MissionController({
                   type="text"
                   value={selectedBridgeChannelId}
                   onChange={(e) => setSelectedBridgeChannelId(e.target.value)}
-                  placeholder="Channel ID (or Connect token first to auto-list)"
+                  placeholder="Auto-picks #general once connected"
                   className="w-full px-3 py-2 text-xs font-mono border border-slate-300 rounded-lg bg-white text-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900/15"
                 />
               )}
@@ -893,7 +920,7 @@ export function MissionController({
 
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
             <p className="text-xs text-slate-500">
-              In Discord, just type normally in the linked channel to message the active sub-agent, use Discord&apos;s Reply button on any bot post, or type <code className="font-mono text-slate-700">!spawn &lt;task&gt;</code> to launch a new sub-agent directly from Discord.
+              Type directly in the Discord channel to talk with the active sub-agent (or <code className="font-mono text-slate-700">!spawn &lt;task&gt;</code> to launch one). On Vercel serverless, keep Mission Control open or trigger <code className="font-mono text-slate-700">/api/missions/discord/sync</code> to pull Discord replies.
             </p>
             <button
               type="submit"
@@ -901,7 +928,11 @@ export function MissionController({
               className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-slate-900 text-white hover:bg-slate-800 disabled:opacity-60 cursor-pointer shrink-0"
             >
               <Link2 className="w-3.5 h-3.5" />
-              {connectingBridge ? 'Connecting...' : 'Connect & Fetch Channels'}
+              {connectingBridge
+                ? 'Connecting...'
+                : discordBridge.connected
+                ? 'Save Channel & Re-Sync'
+                : 'Connect & Fetch Channels'}
             </button>
           </div>
         </form>

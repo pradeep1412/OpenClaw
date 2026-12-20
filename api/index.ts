@@ -1253,6 +1253,8 @@ export function getPublicDiscordBridgeStatus() {
   const token = getActiveDiscordBotToken();
   return {
     hasBotToken: Boolean(token),
+    envBotTokenSet: Boolean((process.env.DISCORD_BOT_TOKEN || '').trim()),
+    envChannelIdSet: Boolean((process.env.DISCORD_CHANNEL_ID || '').trim()),
     tokenMasked: maskToken(token),
     connected: Boolean(token && (discordBridge.connected || discordBridge.gatewayStatus === 'connected')),
     botUserId: discordBridge.botUserId,
@@ -1657,7 +1659,11 @@ async function handleInboundDiscordMessage(msg: RawDiscordMessage): Promise<{
       msg.channel_id,
       `🚀 Spawned sub-agent **${newAgent.name}** (\`${newAgent.id}\`) in Mission Control. Running step 1 now...`
     );
-    void executeMissionStep(newAgent.id);
+    if (process.env.VERCEL) {
+      await executeMissionStep(newAgent.id);
+    } else {
+      void executeMissionStep(newAgent.id);
+    }
     return { handled: true, routedAgentId: newAgent.id, routedAgentName: newAgent.name };
   }
 
@@ -1695,7 +1701,7 @@ async function handleInboundDiscordMessage(msg: RawDiscordMessage): Promise<{
     }
   }
 
-  // 2d. Plain text in a linked Discord channel: pick waiting_input -> running -> paused in that channel
+  // 2d. Plain text in a linked Discord channel: pick waiting_input -> running -> paused -> most recent in that channel
   if (!targetAgent) {
     const channelAgents = missionAgents.filter(
       (a) =>
@@ -1707,7 +1713,9 @@ async function handleInboundDiscordMessage(msg: RawDiscordMessage): Promise<{
       channelAgents.find((a) => a.status === 'running') ||
       channelAgents.find((a) => a.status === 'paused') ||
       missionAgents.find((a) => a.status === 'waiting_input') ||
-      missionAgents.find((a) => a.status === 'running');
+      missionAgents.find((a) => a.status === 'running') ||
+      channelAgents[0] ||
+      missionAgents[0];
   }
 
   if (targetAgent && messageForAgent) {
@@ -1726,10 +1734,66 @@ async function handleInboundDiscordMessage(msg: RawDiscordMessage): Promise<{
     return { handled: true, routedAgentId: targetAgent.id, routedAgentName: targetAgent.name };
   }
 
-  // No sub-agent yet — still capture in live Discord channel feed so Mission Control shows incoming Discord text!
+  // No sub-agent yet — answer directly using the active OpenClaw gateway model so Discord never stays silent!
   discordBridge.recentChannelFeed.push(feedEntry);
   saveMissionsStore();
+
+  const tempAgent: MissionAgent = {
+    id: 'gateway-direct',
+    name: 'OpenClaw Gateway',
+    role: 'Direct Discord Assistant',
+    objective: cleanedContent,
+    providerId: activeRouting.primaryProvider as MissionAgent['providerId'],
+    modelId: activeRouting.primaryModel,
+    intervalSec: 30,
+    maxSteps: 1,
+    stepCount: 0,
+    inputMode: 'autonomous',
+    status: 'running',
+    discordWebhookUrl: '',
+    discordChannelId: msg.channel_id,
+    discordChannelLabel: '#general',
+    discordMentionUserId: '',
+    pendingQuestion: null,
+    messages: [],
+    lastSummary: '',
+    lastError: null,
+    lastRunAt: null,
+    nextRunAt: null,
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  };
+
+  const directLlm = await runMissionCompletionWithFailover(
+    tempAgent,
+    'You are OpenClaw Assistant connected directly to a Discord channel. Reply concisely and helpfully in plain text. Mention that the user can type `!spawn <task>` anytime to launch a persistent background sub-agent.',
+    `${senderName} says in Discord: ${cleanedContent}`
+  );
+  const directReply = directLlm.ok
+    ? directLlm.text.slice(0, 1850)
+    : `Received your message in Mission Control (${senderName}: "${cleanedContent.slice(0, 100)}"), but no upstream model API key is configured on the server yet. Spawn a sub-agent or set NVIDIA_API_KEY / GITHUB_TOKEN / OPENROUTER_API_KEY.`;
+  await postPlainDiscordChannelMessage(msg.channel_id, directReply);
   return { handled: true };
+}
+
+let lastBootstrapAttemptAt = 0;
+
+export async function ensureDiscordBotBootstrapped(force = false): Promise<void> {
+  loadMissionsStore(true);
+  const token = getActiveDiscordBotToken();
+  if (!token) return;
+  if (
+    !force &&
+    discordBridge.connected &&
+    discordBridge.botUserId &&
+    discordBridge.availableChannels.length > 0 &&
+    discordBridge.defaultChannelId
+  ) {
+    return;
+  }
+  if (!force && Date.now() - lastBootstrapAttemptAt < 10000) return;
+  lastBootstrapAttemptAt = Date.now();
+  await connectDiscordBot({});
 }
 
 export async function syncDiscordChannelMessages(force = false): Promise<{
@@ -1737,6 +1801,7 @@ export async function syncDiscordChannelMessages(force = false): Promise<{
   ingestedCount: number;
   error?: string;
 }> {
+  await ensureDiscordBotBootstrapped(false);
   loadMissionsStore(true);
   const token = getActiveDiscordBotToken();
   if (!token) {
@@ -1749,6 +1814,7 @@ export async function syncDiscordChannelMessages(force = false): Promise<{
         discordBridge.defaultChannelId,
         process.env.DISCORD_CHANNEL_ID || '',
         ...missionAgents.map((a) => a.discordChannelId || ''),
+        ...discordBridge.availableChannels.slice(0, 3).map((c) => c.id),
       ]
         .map((s) => s.trim())
         .filter(Boolean)
@@ -1756,7 +1822,7 @@ export async function syncDiscordChannelMessages(force = false): Promise<{
   );
 
   if (channelIds.length === 0) {
-    return { ok: false, ingestedCount: 0, error: 'Select a Discord channel first.' };
+    return { ok: false, ingestedCount: 0, error: 'No Discord text channels discovered yet for this bot.' };
   }
 
   let ingestedCount = 0;
@@ -1779,18 +1845,23 @@ export async function syncDiscordChannelMessages(force = false): Promise<{
         },
         6000
       );
-      if (!res.ok) continue;
+      if (!res.ok) {
+        if (res.status === 401 || res.status === 403) {
+          discordBridge.gatewayError = `Discord returned HTTP ${res.status} reading channel ${chId} — verify Bot Token and "View Channel" + "Read Message History" permissions.`;
+        }
+        continue;
+      }
 
       const msgs = (await res.json()) as RawDiscordMessage[];
       if (!Array.isArray(msgs) || msgs.length === 0) continue;
 
       // Discord returns newest-first; process oldest-first
       const ordered = [...msgs].reverse();
-      const cutoffMs = Date.now() - 120 * 1000;
+      const cutoffMs = Date.now() - 180 * 1000;
 
       for (const m of ordered) {
         if (!afterId) {
-          // On initial sync, only treat very recent (<2m) human messages as live prompts; mark older ones seen
+          // On initial sync, only treat very recent (<3m) human messages as live prompts; mark older ones seen
           const ts = m.timestamp ? new Date(m.timestamp).getTime() : 0;
           discordBridge.lastMessageIdByChannel[chId] = m.id;
           if (!ts || ts < cutoffMs) {
@@ -1886,11 +1957,26 @@ export async function connectDiscordBot(params: {
     }
     discordBridge.availableChannels = channels;
 
-    const chosenId = (params.defaultChannelId || discordBridge.defaultChannelId || channels[0]?.id || '').trim();
+    const generalChannel = channels.find((c) => c.name.toLowerCase() === 'general');
+    const chosenId = (
+      params.defaultChannelId ||
+      discordBridge.defaultChannelId ||
+      process.env.DISCORD_CHANNEL_ID ||
+      generalChannel?.id ||
+      channels[0]?.id ||
+      ''
+    ).trim();
     if (chosenId) {
       discordBridge.defaultChannelId = chosenId;
       const matched = channels.find((c) => c.id === chosenId);
       discordBridge.defaultChannelName = matched ? `#${matched.name}` : `#${chosenId.slice(-4)}`;
+      // Backfill any unlinked sub-agents so they receive messages from this channel
+      for (const a of missionAgents) {
+        if (!a.discordChannelId) {
+          a.discordChannelId = chosenId;
+          a.discordChannelLabel = discordBridge.defaultChannelName;
+        }
+      }
     }
 
     saveMissionsStore();
@@ -2223,19 +2309,26 @@ export async function executeMissionStep(agentId: string): Promise<MissionAgent 
       .map((m) => `[${m.sender.toUpperCase()} ${m.kind}] ${m.text}`)
       .join('\n');
 
-    const inputGuidance =
-      agent.inputMode === 'every_step'
-        ? 'After producing concrete progress for this step, set "action": "ask_input" and ask the operator a focused confirmation or next-direction question with 2-3 short options.'
-        : agent.inputMode === 'auto'
-        ? 'If you need a human decision, approval, credentials choice, or clarification before continuing, set "action": "ask_input" with a specific "question" and 2-3 short "options". Otherwise use "progress" (or "completed" if the objective is fully satisfied).'
-        : 'Work autonomously using "progress" until the objective is complete, then return "completed".';
+    const latestMsg = agent.messages[agent.messages.length - 1];
+    const hasFreshOperatorInput =
+      latestMsg &&
+      latestMsg.kind === 'input' &&
+      (latestMsg.sender === 'discord' || latestMsg.sender === 'user');
+
+    const inputGuidance = hasFreshOperatorInput
+      ? `The operator JUST sent a direct message: "${latestMsg.text}". Address their message directly, naturally, and concisely in "summary" FIRST, then take or propose the next concrete step. Only use "ask_input" if you genuinely need another decision.`
+      : agent.inputMode === 'every_step'
+      ? 'After producing concrete progress for this step, set "action": "ask_input" and ask the operator a focused confirmation or next-direction question with 2-3 short options.'
+      : agent.inputMode === 'auto'
+      ? 'Work autonomously using "progress" (or "completed" if done). Only set "action": "ask_input" if you genuinely hit a missing credential, ambiguity, or high-impact decision that requires human input.'
+      : 'Work autonomously using "progress" until the objective is complete, then return "completed".';
 
     const systemPrompt = [
-      `You are "${agent.name}", a background autonomous sub-agent inside ClawMesh Mission Controller.`,
+      `You are "${agent.name}", a background autonomous sub-agent inside ClawMesh Mission Control.`,
       `Role: ${agent.role}.`,
       `Step ${agent.stepCount + 1} of max ${agent.maxSteps}.`,
       inputGuidance,
-      `Respond ONLY with valid JSON: {"action":"progress"|"ask_input"|"completed","summary":"concise actionable findings or work done in this step","question":"short question if ask_input else empty string","options":["Option A","Option B"]}.`,
+      `Respond ONLY with valid JSON: {"action":"progress"|"ask_input"|"completed","summary":"direct response to the user and/or actionable work completed","question":"short question if ask_input else empty string","options":["Option A","Option B"]}.`,
     ].join('\n');
 
     const userPrompt = [
@@ -2365,6 +2458,7 @@ export async function executeMissionStep(agentId: string): Promise<MissionAgent 
         title: `🛰️ ${agent.name} · Step ${agent.stepCount}/${agent.maxSteps}`,
         description: parsed.summary,
         color: 0x5865f2,
+        plainText: hasFreshOperatorInput ? `**${agent.name}:** ${parsed.summary.slice(0, 1500)}` : undefined,
         fields: [
           { name: 'Model', value: `\`${routedModel}\``, inline: true },
           { name: 'Next Run', value: `in ${agent.intervalSec}s`, inline: true },
@@ -4982,7 +5076,8 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
     if (pathname === '/api/missions') {
       if (method === 'GET') {
         loadMissionsStore(true);
-        if (getActiveDiscordBotToken() && (discordBridge.defaultChannelId || missionAgents.some((a) => a.discordChannelId))) {
+        await ensureDiscordBotBootstrapped(false);
+        if (getActiveDiscordBotToken()) {
           await syncDiscordChannelMessages(false);
         }
         const agents = [...missionAgents].sort(
@@ -5015,6 +5110,7 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
 
       if (method === 'POST') {
         loadMissionsStore(true);
+        await ensureDiscordBotBootstrapped(false);
         const body = (await readJsonBody(req)) as {
           name?: string;
           role?: string;
@@ -5135,9 +5231,13 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
           }
         }
 
-        // Start running in the background without blocking creation
+        // Execute step 1 immediately (awaited on Vercel serverless so lambda doesn't freeze mid-flight)
         if (autoStart) {
-          void executeMissionStep(agent.id);
+          if (process.env.VERCEL) {
+            await executeMissionStep(agent.id);
+          } else {
+            void executeMissionStep(agent.id);
+          }
         }
 
         sendJson(res, 201, { ok: true, agent });
