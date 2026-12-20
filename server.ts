@@ -19,6 +19,12 @@ async function startServer() {
     void handleApiRequest(req, res, pathname);
   });
 
+  // Mirror vercel.json rewrite: expose OpenAI & Anthropic compatible /v1/* endpoints directly
+  app.use('/v1', (req: Request, res: Response) => {
+    const subPath = req.originalUrl.split('?')[0].replace(/^\/v1/, '');
+    void handleApiRequest(req, res, `/api/openclaw/v1${subPath}`);
+  });
+
   if (!isProduction) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({

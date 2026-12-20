@@ -12,6 +12,7 @@ import {
   BookOpen,
   Sparkles,
   Bell,
+  Gauge,
 } from 'lucide-react';
 import {
   INITIAL_QUOTAS,
@@ -31,9 +32,10 @@ import { SetupGuide } from './components/SetupGuide';
 import { OpenRouterModal } from './components/OpenRouterModal';
 import { TailmateInspector } from './components/TailmateInspector';
 import { DiscordCronManager } from './components/DiscordCronManager';
+import { FreeLlmHub } from './components/FreeLlmHub';
 import { generateOpenClawJson, generateVercelJson } from './utils/configGenerators';
 
-type NavTab = 'overview' | 'tailmate' | 'discord-cron' | 'setup' | 'topology' | 'usage' | 'configs' | 'sandbox';
+type NavTab = 'overview' | 'freellm' | 'tailmate' | 'discord-cron' | 'setup' | 'topology' | 'usage' | 'configs' | 'sandbox';
 
 interface PersistedState {
   primaryProvider: InferenceProviderId;
@@ -71,6 +73,7 @@ const DEFAULT_STATE: PersistedState = {
 
 const NAV_ITEMS: Array<{ id: NavTab; label: string; Icon: typeof Layers }> = [
   { id: 'overview', label: 'Model Switcher', Icon: Layers },
+  { id: 'freellm', label: 'FreeLLM Router', Icon: Gauge },
   { id: 'tailmate', label: 'TailMate Logs', Icon: Terminal },
   { id: 'discord-cron', label: 'Discord & Cron', Icon: Bell },
   { id: 'setup', label: 'Setup Guide', Icon: BookOpen },
@@ -691,6 +694,10 @@ export default function App() {
               onNavigateTab={(t) => setActiveTab(t)}
               onOpenOpenRouterModal={() => setOpenRouterModalOpen(true)}
             />
+          )}
+
+          {activeTab === 'freellm' && (
+            <FreeLlmHub onNavigateTab={(t) => setActiveTab(t)} />
           )}
 
           {activeTab === 'tailmate' && (
