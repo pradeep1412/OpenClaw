@@ -1124,6 +1124,643 @@ async function sendDiscordWebhook(webhookUrl: string, payload: {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Mission Controller: Background Sub-Agents + Discord Two-Way Input Engine
+// ---------------------------------------------------------------------------
+
+export type MissionStatus = 'idle' | 'running' | 'waiting_input' | 'paused' | 'completed' | 'error';
+export type MissionInputMode = 'auto' | 'every_step' | 'autonomous';
+
+export interface MissionMessage {
+  id: string;
+  timestamp: string;
+  sender: 'agent' | 'user' | 'discord' | 'system';
+  kind: 'output' | 'question' | 'input' | 'discord_sync' | 'status';
+  text: string;
+  options?: string[];
+  modelUsed?: string;
+  latencyMs?: number;
+  discordDelivered?: boolean;
+}
+
+export interface MissionAgent {
+  id: string;
+  name: string;
+  role: string;
+  objective: string;
+  providerId: 'nvidia' | 'github' | 'openrouter' | 'colab' | 'kaggle';
+  modelId: string;
+  intervalSec: number;
+  maxSteps: number;
+  stepCount: number;
+  inputMode: MissionInputMode;
+  status: MissionStatus;
+  discordWebhookUrl: string;
+  discordChannelLabel: string;
+  discordMentionUserId: string;
+  pendingQuestion: {
+    id: string;
+    question: string;
+    options: string[];
+    askedAt: string;
+  } | null;
+  messages: MissionMessage[];
+  lastSummary: string;
+  lastError: string | null;
+  lastRunAt: string | null;
+  nextRunAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+const MISSIONS_STORE_CANDIDATES = [
+  path.join(process.cwd(), '.data', 'missions-store.json'),
+  path.join('/tmp', 'missions-store.json'),
+];
+
+const missionAgents: MissionAgent[] = [];
+const runningMissionIds = new Set<string>();
+let lastMissionsMtimeMs = 0;
+
+function resolveWritableMissionsStorePath(): string {
+  for (const candidate of MISSIONS_STORE_CANDIDATES) {
+    try {
+      const dir = path.dirname(candidate);
+      if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+      return candidate;
+    } catch {
+      continue;
+    }
+  }
+  return MISSIONS_STORE_CANDIDATES[1];
+}
+
+function saveMissionsStore() {
+  try {
+    const file = resolveWritableMissionsStorePath();
+    writeFileSync(
+      file,
+      JSON.stringify({ agents: missionAgents }, null, 2),
+      'utf8'
+    );
+    try {
+      lastMissionsMtimeMs = statSync(file).mtimeMs;
+    } catch {
+      // ignore stat errors
+    }
+  } catch {
+    // Non-fatal
+  }
+}
+
+function loadMissionsStore(onlyIfChanged = false) {
+  for (const candidate of MISSIONS_STORE_CANDIDATES) {
+    try {
+      if (!existsSync(candidate)) continue;
+      const mtimeMs = statSync(candidate).mtimeMs;
+      if (onlyIfChanged && mtimeMs <= lastMissionsMtimeMs) return;
+      const parsed = JSON.parse(readFileSync(candidate, 'utf8')) as {
+        agents?: MissionAgent[];
+      };
+      if (Array.isArray(parsed.agents)) {
+        missionAgents.splice(0, missionAgents.length, ...parsed.agents);
+      }
+      lastMissionsMtimeMs = mtimeMs;
+      return;
+    } catch {
+      continue;
+    }
+  }
+}
+
+loadMissionsStore(false);
+
+function appendMissionMessage(agent: MissionAgent, msg: Omit<MissionMessage, 'id' | 'timestamp'>): MissionMessage {
+  const entry: MissionMessage = {
+    id: `mm-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+    timestamp: new Date().toISOString(),
+    ...msg,
+  };
+  agent.messages.push(entry);
+  if (agent.messages.length > 80) {
+    agent.messages = agent.messages.slice(-80);
+  }
+  agent.updatedAt = new Date().toISOString();
+  return entry;
+}
+
+async function dispatchMissionToDiscord(
+  agent: MissionAgent,
+  params: {
+    title: string;
+    description: string;
+    color?: number;
+    fields?: Array<{ name: string; value: string; inline?: boolean }>;
+    pingUser?: boolean;
+  }
+): Promise<{ ok: boolean; error?: string }> {
+  const url = (agent.discordWebhookUrl || process.env.DISCORD_WEBHOOK_URL || '').trim();
+  if (!url || !url.startsWith('https://discord.com/api/webhooks/')) {
+    return { ok: false, error: 'No Discord webhook configured for this sub-agent' };
+  }
+  const mention =
+    params.pingUser && agent.discordMentionUserId.trim()
+      ? `<@${agent.discordMentionUserId.replace(/[<@!>]/g, '').trim()}> `
+      : '';
+  try {
+    const { res } = await timedFetch(
+      url,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          username: `${agent.name} · Sub-Agent`,
+          content: mention ? `${mention}Sub-agent **${agent.name}** needs your input.` : undefined,
+          embeds: [
+            {
+              title: params.title,
+              description: params.description.slice(0, 3800),
+              color: params.color ?? 0x0f172a,
+              fields: params.fields,
+              footer: {
+                text: `Agent ID: ${agent.id} · Step ${agent.stepCount}/${agent.maxSteps} · Reply in Mission Control or Discord`,
+              },
+              timestamp: new Date().toISOString(),
+            },
+          ],
+        }),
+      },
+      6000
+    );
+    return { ok: res.ok, error: res.ok ? undefined : `Discord HTTP ${res.status}` };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Discord dispatch failed' };
+  }
+}
+
+function parseMissionStepOutput(rawText: string): {
+  action: 'progress' | 'ask_input' | 'completed';
+  summary: string;
+  question: string;
+  options: string[];
+} {
+  const cleaned = rawText.trim();
+  // Try JSON object extraction first
+  const jsonMatch = cleaned.match(/\{[\s\S]*\}/);
+  if (jsonMatch) {
+    try {
+      const parsed = JSON.parse(jsonMatch[0]) as {
+        action?: string;
+        status?: string;
+        summary?: string;
+        output?: string;
+        question?: string;
+        options?: unknown[];
+      };
+      const rawAction = String(parsed.action || parsed.status || '').toLowerCase();
+      const action: 'progress' | 'ask_input' | 'completed' =
+        rawAction.includes('wait') || rawAction.includes('ask') || rawAction.includes('input')
+          ? 'ask_input'
+          : rawAction.includes('complete') || rawAction.includes('done')
+          ? 'completed'
+          : 'progress';
+      const summary = String(parsed.summary || parsed.output || cleaned).trim();
+      const question = String(parsed.question || '').trim();
+      const options = Array.isArray(parsed.options)
+        ? parsed.options.map((o) => String(o).trim()).filter(Boolean).slice(0, 4)
+        : [];
+      return { action, summary, question, options };
+    } catch {
+      // fall through to text heuristics
+    }
+  }
+
+  const questionLine = cleaned.match(/(?:NEEDS_INPUT|QUESTION|ASK_USER)\s*:\s*(.+)/i);
+  const completedMatch = /(?:STATUS\s*:\s*COMPLETED|TASK_COMPLETED)/i.test(cleaned);
+  return {
+    action: questionLine ? 'ask_input' : completedMatch ? 'completed' : 'progress',
+    summary: cleaned.replace(/(?:NEEDS_INPUT|QUESTION|ASK_USER)\s*:\s*.+/i, '').trim() || cleaned,
+    question: questionLine ? questionLine[1].trim() : '',
+    options: [],
+  };
+}
+
+async function runMissionCompletionWithFailover(
+  agent: MissionAgent,
+  systemPrompt: string,
+  userPrompt: string
+): Promise<{
+  ok: boolean;
+  text: string;
+  providerId: string;
+  modelId: string;
+  latencyMs: number;
+  error?: string;
+}> {
+  const ranked = getRankedRouteCandidates();
+  const preferred = ranked.find(
+    (m) => m.providerId === agent.providerId && m.modelId === agent.modelId && m.configured
+  );
+  const queue = [
+    ...(preferred ? [preferred] : []),
+    ...ranked.filter(
+      (m) =>
+        m.available &&
+        !(m.providerId === agent.providerId && m.modelId === agent.modelId)
+    ),
+  ].slice(0, 5);
+
+  const errors: string[] = [];
+  for (const candidate of queue) {
+    const targets = resolveProviderTargets(candidate.providerId);
+    const t = targets.find((x) => x.configured);
+    if (!t) continue;
+    const started = Date.now();
+    try {
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        ...(candidate.providerId === 'colab' || candidate.providerId === 'kaggle'
+          ? buildTunnelHeaders(t.token)
+          : {}),
+      };
+      if (t.token) headers.Authorization = `Bearer ${t.token}`;
+
+      const { res: upstream } = await timedFetch(
+        t.endpoint,
+        {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            model: candidate.modelId,
+            messages: [
+              { role: 'system', content: systemPrompt },
+              { role: 'user', content: userPrompt },
+            ],
+            max_tokens: 900,
+            temperature: 0.3,
+            stream: false,
+          }),
+        },
+        35000
+      );
+      const latencyMs = Math.max(1, Date.now() - started);
+      if (upstream.ok) {
+        const data = (await upstream.json()) as {
+          choices?: Array<{ message?: { content?: string } }>;
+        };
+        const content = data.choices?.[0]?.message?.content?.trim() || '';
+        if (content) {
+          recordModelOutcome({
+            providerId: candidate.providerId,
+            modelId: candidate.modelId,
+            status: 200,
+            latencyMs,
+          });
+          return {
+            ok: true,
+            text: content,
+            providerId: candidate.providerId,
+            modelId: candidate.modelId,
+            latencyMs,
+          };
+        }
+      } else {
+        recordModelOutcome({
+          providerId: candidate.providerId,
+          modelId: candidate.modelId,
+          status: upstream.status,
+          latencyMs,
+          reason: `Mission HTTP ${upstream.status}`,
+        });
+        errors.push(`${candidate.providerId}/${candidate.modelId}: HTTP ${upstream.status}`);
+      }
+    } catch (err) {
+      errors.push(`${candidate.providerId}/${candidate.modelId}: ${err instanceof Error ? err.message : 'failed'}`);
+    }
+  }
+
+  return {
+    ok: false,
+    text: '',
+    providerId: agent.providerId,
+    modelId: agent.modelId,
+    latencyMs: 0,
+    error:
+      errors.length > 0
+        ? errors.join('; ')
+        : 'No verified provider API key configured on server (NVIDIA_API_KEY, GITHUB_TOKEN, or OPENROUTER_API_KEY).',
+  };
+}
+
+export async function executeMissionStep(agentId: string): Promise<MissionAgent | null> {
+  loadMissionsStore(true);
+  const agent = missionAgents.find((a) => a.id === agentId);
+  if (!agent) return null;
+  if (runningMissionIds.has(agent.id)) return agent;
+
+  runningMissionIds.add(agent.id);
+  try {
+    agent.status = 'running';
+    agent.lastError = null;
+    agent.updatedAt = new Date().toISOString();
+    saveMissionsStore();
+
+    const recentHistory = agent.messages
+      .slice(-10)
+      .map((m) => `[${m.sender.toUpperCase()} ${m.kind}] ${m.text}`)
+      .join('\n');
+
+    const inputGuidance =
+      agent.inputMode === 'every_step'
+        ? 'After producing concrete progress for this step, set "action": "ask_input" and ask the operator a focused confirmation or next-direction question with 2-3 short options.'
+        : agent.inputMode === 'auto'
+        ? 'If you need a human decision, approval, credentials choice, or clarification before continuing, set "action": "ask_input" with a specific "question" and 2-3 short "options". Otherwise use "progress" (or "completed" if the objective is fully satisfied).'
+        : 'Work autonomously using "progress" until the objective is complete, then return "completed".';
+
+    const systemPrompt = [
+      `You are "${agent.name}", a background autonomous sub-agent inside ClawMesh Mission Controller.`,
+      `Role: ${agent.role}.`,
+      `Step ${agent.stepCount + 1} of max ${agent.maxSteps}.`,
+      inputGuidance,
+      `Respond ONLY with valid JSON: {"action":"progress"|"ask_input"|"completed","summary":"concise actionable findings or work done in this step","question":"short question if ask_input else empty string","options":["Option A","Option B"]}.`,
+    ].join('\n');
+
+    const userPrompt = [
+      `Objective: ${agent.objective}`,
+      recentHistory ? `\nConversation & Execution History:\n${recentHistory}` : '\nNo prior steps yet — begin step 1.',
+    ].join('\n');
+
+    const llm = await runMissionCompletionWithFailover(agent, systemPrompt, userPrompt);
+
+    if (!llm.ok) {
+      agent.stepCount += 1;
+      agent.lastRunAt = new Date().toISOString();
+      agent.lastError = llm.error || 'Model execution failed';
+      agent.status = 'waiting_input';
+      const fallbackQuestion = `Background model call could not reach an upstream LLM (${agent.lastError}). Provide manual direction or reply "retry" after setting your provider API key.`;
+      agent.pendingQuestion = {
+        id: `q-${Date.now().toString(36)}`,
+        question: fallbackQuestion,
+        options: ['Retry step', 'Continue with manual note', 'Pause agent'],
+        askedAt: new Date().toISOString(),
+      };
+      appendMissionMessage(agent, {
+        sender: 'agent',
+        kind: 'question',
+        text: fallbackQuestion,
+        options: agent.pendingQuestion.options,
+      });
+      const discordRes = await dispatchMissionToDiscord(agent, {
+        title: `⚠️ ${agent.name} needs operator input`,
+        description: fallbackQuestion,
+        color: 0xf59e0b,
+        pingUser: true,
+        fields: [
+          { name: 'Reply in Discord', value: `\`!reply ${agent.id} <your input>\``, inline: false },
+        ],
+      });
+      if (discordRes.ok) {
+        appendMissionMessage(agent, {
+          sender: 'discord',
+          kind: 'discord_sync',
+          text: `Sent alert to Discord (${agent.discordChannelLabel || 'linked webhook'})`,
+          discordDelivered: true,
+        });
+      }
+      saveMissionsStore();
+      return agent;
+    }
+
+    const parsed = parseMissionStepOutput(llm.text);
+    agent.stepCount += 1;
+    agent.lastRunAt = new Date().toISOString();
+    agent.lastSummary = parsed.summary;
+
+    const routedModel = `${llm.providerId}/${llm.modelId}`;
+    appendMissionMessage(agent, {
+      sender: 'agent',
+      kind: 'output',
+      text: parsed.summary,
+      modelUsed: routedModel,
+      latencyMs: llm.latencyMs,
+    });
+
+    const reachedCap = agent.stepCount >= agent.maxSteps;
+    const shouldAskInput =
+      !reachedCap &&
+      (parsed.action === 'ask_input' ||
+        (agent.inputMode === 'every_step' && parsed.action !== 'completed'));
+
+    if (shouldAskInput) {
+      const qText =
+        parsed.question ||
+        'Review this step output and confirm how you would like me to proceed.';
+      const opts =
+        parsed.options.length > 0
+          ? parsed.options
+          : ['Approve & continue', 'Adjust direction', 'Mark complete'];
+      agent.status = 'waiting_input';
+      agent.nextRunAt = null;
+      agent.pendingQuestion = {
+        id: `q-${Date.now().toString(36)}`,
+        question: qText,
+        options: opts,
+        askedAt: new Date().toISOString(),
+      };
+      appendMissionMessage(agent, {
+        sender: 'agent',
+        kind: 'question',
+        text: qText,
+        options: opts,
+        modelUsed: routedModel,
+      });
+
+      const discordRes = await dispatchMissionToDiscord(agent, {
+        title: `💬 ${agent.name} asks for your input`,
+        description: `**Step ${agent.stepCount} Summary:**\n${parsed.summary.slice(0, 1200)}\n\n**Question:**\n${qText}`,
+        color: 0xf59e0b,
+        pingUser: true,
+        fields: [
+          { name: 'Options', value: opts.map((o, i) => `${i + 1}. ${o}`).join('\n'), inline: true },
+          { name: 'Reply via Discord', value: `\`!reply ${agent.id} <your answer>\``, inline: true },
+        ],
+      });
+      if (discordRes.ok) {
+        appendMissionMessage(agent, {
+          sender: 'discord',
+          kind: 'discord_sync',
+          text: `Delivered question to Discord (${agent.discordChannelLabel || 'linked webhook'})`,
+          discordDelivered: true,
+        });
+      }
+    } else if (parsed.action === 'completed' || reachedCap) {
+      agent.status = 'completed';
+      agent.nextRunAt = null;
+      agent.pendingQuestion = null;
+      appendMissionMessage(agent, {
+        sender: 'system',
+        kind: 'status',
+        text: reachedCap
+          ? `Reached max steps (${agent.maxSteps}) and finished mission.`
+          : 'Objective completed.',
+      });
+
+      const discordRes = await dispatchMissionToDiscord(agent, {
+        title: `✅ ${agent.name} completed mission`,
+        description: parsed.summary,
+        color: 0x10b981,
+        fields: [
+          { name: 'Model', value: `\`${routedModel}\``, inline: true },
+          { name: 'Steps', value: `${agent.stepCount}/${agent.maxSteps}`, inline: true },
+        ],
+      });
+      if (discordRes.ok) {
+        appendMissionMessage(agent, {
+          sender: 'discord',
+          kind: 'discord_sync',
+          text: `Posted completion summary to Discord (${agent.discordChannelLabel || 'linked webhook'})`,
+          discordDelivered: true,
+        });
+      }
+    } else {
+      agent.status = 'running';
+      agent.pendingQuestion = null;
+      agent.nextRunAt = new Date(Date.now() + Math.max(10, agent.intervalSec) * 1000).toISOString();
+
+      const discordRes = await dispatchMissionToDiscord(agent, {
+        title: `🛰️ ${agent.name} · Step ${agent.stepCount}/${agent.maxSteps}`,
+        description: parsed.summary,
+        color: 0x5865f2,
+        fields: [
+          { name: 'Model', value: `\`${routedModel}\``, inline: true },
+          { name: 'Next Run', value: `in ${agent.intervalSec}s`, inline: true },
+        ],
+      });
+      if (discordRes.ok) {
+        appendMissionMessage(agent, {
+          sender: 'discord',
+          kind: 'discord_sync',
+          text: `Streamed step ${agent.stepCount} to Discord (${agent.discordChannelLabel || 'linked webhook'})`,
+          discordDelivered: true,
+        });
+      }
+    }
+
+    recordTailmateLog({
+      method: 'POST',
+      path: '/api/missions/step',
+      clientIp: '127.0.0.1',
+      userAgent: `MissionSubAgent/${agent.id}`,
+      providerId: llm.providerId,
+      modelId: llm.modelId,
+      latencyMs: llm.latencyMs,
+      status: 200,
+      recoveredByFallback: llm.modelId !== agent.modelId,
+      nodeLabel: agent.name,
+      requestPayload: { agentId: agent.id, step: agent.stepCount, objective: agent.objective },
+      responsePreview: parsed.summary.slice(0, 260),
+    });
+
+    saveMissionsStore();
+    return agent;
+  } finally {
+    runningMissionIds.delete(agent.id);
+  }
+}
+
+export async function replyToMissionAgent(params: {
+  id: string;
+  message: string;
+  source: 'dashboard' | 'discord';
+  senderName?: string;
+  triggerNextStep?: boolean;
+}): Promise<{ ok: boolean; agent?: MissionAgent; discordSynced?: boolean; error?: string }> {
+  loadMissionsStore(true);
+  const query = params.id.trim().toLowerCase();
+  const agent =
+    missionAgents.find((a) => a.id.toLowerCase() === query) ||
+    missionAgents.find((a) => a.name.toLowerCase() === query) ||
+    missionAgents.find((a) => a.name.toLowerCase().includes(query));
+
+  if (!agent) {
+    return { ok: false, error: `Sub-agent "${params.id}" not found.` };
+  }
+
+  const trimmed = params.message.trim();
+  if (!trimmed) {
+    return { ok: false, error: 'Reply message cannot be empty.' };
+  }
+
+  if (/^pause agent$/i.test(trimmed)) {
+    agent.status = 'paused';
+    agent.pendingQuestion = null;
+    agent.nextRunAt = null;
+    appendMissionMessage(agent, {
+      sender: 'user',
+      kind: 'input',
+      text: `${trimmed} (via ${params.source})`,
+    });
+    saveMissionsStore();
+    return { ok: true, agent };
+  }
+
+  if (/^mark complete$/i.test(trimmed)) {
+    agent.status = 'completed';
+    agent.pendingQuestion = null;
+    agent.nextRunAt = null;
+    appendMissionMessage(agent, {
+      sender: 'user',
+      kind: 'input',
+      text: `${trimmed} (via ${params.source})`,
+    });
+    saveMissionsStore();
+    return { ok: true, agent };
+  }
+
+  appendMissionMessage(agent, {
+    sender: params.source === 'discord' ? 'discord' : 'user',
+    kind: 'input',
+    text: `${params.senderName ? `${params.senderName}: ` : ''}${trimmed}`,
+  });
+  agent.pendingQuestion = null;
+  agent.status = 'running';
+  agent.nextRunAt = new Date().toISOString();
+  saveMissionsStore();
+
+  let discordSynced = false;
+  if (params.source === 'dashboard') {
+    const syncRes = await dispatchMissionToDiscord(agent, {
+      title: `📥 Input received for ${agent.name}`,
+      description: `**Operator:** ${trimmed}`,
+      color: 0x0ea5e9,
+    });
+    discordSynced = syncRes.ok;
+  }
+
+  if (params.triggerNextStep !== false) {
+    await executeMissionStep(agent.id);
+  }
+
+  return { ok: true, agent, discordSynced };
+}
+
+export async function tickDueMissionAgents(): Promise<{ steppedIds: string[]; totalAgents: number }> {
+  loadMissionsStore(true);
+  const now = Date.now();
+  const due = missionAgents.filter(
+    (a) =>
+      a.status === 'running' &&
+      !runningMissionIds.has(a.id) &&
+      (!a.nextRunAt || new Date(a.nextRunAt).getTime() <= now)
+  );
+  const steppedIds: string[] = [];
+  for (const agent of due.slice(0, 3)) {
+    await executeMissionStep(agent.id);
+    steppedIds.push(agent.id);
+  }
+  return { steppedIds, totalAgents: missionAgents.length };
+}
+
 export interface ScheduledTask {
   id: string;
   name: string;
@@ -3123,6 +3760,49 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
       const webhook = (body.webhookUrl || parsedUrl.searchParams.get('webhookUrl') || process.env.DISCORD_WEBHOOK_URL || '').trim();
       const userName = body.user || 'Discord User';
 
+      // 0. Check if Discord user is replying to a Mission Controller sub-agent:
+      //    e.g. "!reply ma-xxx yes proceed" or "@bot reply <agent> <input>" or "reply: <input>"
+      const explicitReplyMatch = rawMsg.match(/^(?:<@!?\d+>\s*)?(?:!reply|reply\s+to|@reply|agent\s+reply)\s+([^\s:]+)\s*:?\s+([\s\S]+)/i);
+      const waitingFallbackMatch = rawMsg.match(/^(?:<@!?\d+>\s*)?(?:input|answer|reply)\s*:\s*([\s\S]+)/i);
+      if (explicitReplyMatch || waitingFallbackMatch) {
+        loadMissionsStore(true);
+        const targetId = explicitReplyMatch
+          ? explicitReplyMatch[1]
+          : missionAgents.find((a) => a.status === 'waiting_input')?.id || '';
+        const answerText = explicitReplyMatch
+          ? explicitReplyMatch[2]
+          : waitingFallbackMatch![1];
+
+        if (!targetId) {
+          sendJson(res, 200, {
+            type: 'chat',
+            text: 'No sub-agent is currently waiting for input. Specify an agent ID: `!reply <agent-id> <your message>`.',
+            discordDispatched: false,
+          });
+          return;
+        }
+
+        const replyResult = await replyToMissionAgent({
+          id: targetId,
+          message: answerText,
+          source: 'discord',
+          senderName: userName,
+          triggerNextStep: true,
+        });
+        sendJson(res, replyResult.ok ? 200 : 404, {
+          type: 'mission_reply',
+          ok: replyResult.ok,
+          agentId: replyResult.agent?.id,
+          agentName: replyResult.agent?.name,
+          status: replyResult.agent?.status,
+          text: replyResult.ok
+            ? `Delivered your input to sub-agent **${replyResult.agent?.name}** (status: ${replyResult.agent?.status}).\nLatest update: ${replyResult.agent?.lastSummary || 'Processing...'}`
+            : replyResult.error || 'Sub-agent not found.',
+          discordDispatched: Boolean(replyResult.ok),
+        });
+        return;
+      }
+
       // 1. Check if user is asking for Image or Video generation
       const mediaIntent = parseMediaFromChat(rawMsg);
       if (mediaIntent.isMedia) {
@@ -3552,6 +4232,8 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
         },
       });
 
+      const cronMissionTick = await tickDueMissionAgents().catch(() => ({ steppedIds: [], totalAgents: 0 }));
+
       sendJson(res, 200, {
         ok: true,
         executedAt: new Date().toISOString(),
@@ -3561,8 +4243,322 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
         autoHealed,
         healDetail,
         discordNotified: Boolean(discordResult?.ok),
+        missionAgentsStepped: cronMissionTick.steppedIds,
         activeRouting,
       });
+      return;
+    }
+
+    // -----------------------------------------------------------------------
+    // Mission Controller: Background Sub-Agents & Discord Interactive APIs
+    // -----------------------------------------------------------------------
+    if (pathname === '/api/missions') {
+      if (method === 'GET') {
+        loadMissionsStore(true);
+        const agents = [...missionAgents].sort(
+          (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
+        );
+        sendJson(
+          res,
+          200,
+          {
+            agents,
+            summary: {
+              total: agents.length,
+              running: agents.filter((a) => a.status === 'running').length,
+              waitingInput: agents.filter((a) => a.status === 'waiting_input').length,
+              paused: agents.filter((a) => a.status === 'paused').length,
+              completed: agents.filter((a) => a.status === 'completed').length,
+              discordLinked: agents.filter((a) => Boolean(a.discordWebhookUrl.trim())).length,
+            },
+            serverRunnerActive: !process.env.VERCEL,
+          },
+          { 'Cache-Control': 'no-store, no-cache, must-revalidate' }
+        );
+        return;
+      }
+
+      if (method === 'POST') {
+        loadMissionsStore(true);
+        const body = (await readJsonBody(req)) as {
+          name?: string;
+          role?: string;
+          objective?: string;
+          providerId?: 'nvidia' | 'github' | 'openrouter' | 'colab' | 'kaggle';
+          modelId?: string;
+          intervalSec?: number;
+          maxSteps?: number;
+          inputMode?: MissionInputMode;
+          discordWebhookUrl?: string;
+          discordChannelLabel?: string;
+          discordMentionUserId?: string;
+          autoStart?: boolean;
+        };
+
+        const objective = (body.objective || '').trim();
+        if (!objective) {
+          sendJson(res, 400, { error: 'Mission objective prompt is required.' });
+          return;
+        }
+
+        const validProv = new Set(['nvidia', 'github', 'openrouter', 'colab', 'kaggle']);
+        const providerId =
+          body.providerId && validProv.has(body.providerId)
+            ? body.providerId
+            : (activeRouting.primaryProvider as MissionAgent['providerId']);
+        const modelId = (body.modelId || '').trim() || activeRouting.primaryModel;
+        const autoStart = body.autoStart !== false;
+        const intervalSec =
+          typeof body.intervalSec === 'number' && Number.isFinite(body.intervalSec)
+            ? Math.max(10, Math.min(3600, Math.round(body.intervalSec)))
+            : 30;
+        const maxSteps =
+          typeof body.maxSteps === 'number' && Number.isFinite(body.maxSteps)
+            ? Math.max(1, Math.min(50, Math.round(body.maxSteps)))
+            : 8;
+        const inputMode: MissionInputMode =
+          body.inputMode === 'every_step' || body.inputMode === 'autonomous' ? body.inputMode : 'auto';
+        const nowIso = new Date().toISOString();
+
+        const agent: MissionAgent = {
+          id: `ma-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+          name: (body.name || '').trim().slice(0, 60) || `Sub-Agent ${missionAgents.length + 1}`,
+          role: (body.role || '').trim().slice(0, 80) || 'Autonomous Background Worker',
+          objective,
+          providerId,
+          modelId,
+          intervalSec,
+          maxSteps,
+          stepCount: 0,
+          inputMode,
+          status: autoStart ? 'running' : 'paused',
+          discordWebhookUrl: (body.discordWebhookUrl || process.env.DISCORD_WEBHOOK_URL || '').trim(),
+          discordChannelLabel: (body.discordChannelLabel || '').trim() || '#mission-ops',
+          discordMentionUserId: (body.discordMentionUserId || '').trim(),
+          pendingQuestion: null,
+          messages: [
+            {
+              id: `mm-init-${Date.now().toString(36)}`,
+              timestamp: nowIso,
+              sender: 'system',
+              kind: 'status',
+              text: `Sub-agent initialized with model ${providerId}/${modelId}. Objective: "${objective}"`,
+            },
+          ],
+          lastSummary: 'Initialized',
+          lastError: null,
+          lastRunAt: null,
+          nextRunAt: autoStart ? nowIso : null,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+
+        missionAgents.unshift(agent);
+        saveMissionsStore();
+
+        if (agent.discordWebhookUrl) {
+          const pingRes = await dispatchMissionToDiscord(agent, {
+            title: `🚀 Sub-Agent Launched: ${agent.name}`,
+            description: `**Role:** ${agent.role}\n**Objective:** ${agent.objective}`,
+            color: 0x10b981,
+            fields: [
+              { name: 'Model', value: `\`${agent.providerId}/${agent.modelId}\``, inline: true },
+              { name: 'Cadence', value: `${agent.intervalSec}s · Max ${agent.maxSteps} steps`, inline: true },
+              { name: 'Reply Command', value: `\`!reply ${agent.id} <message>\``, inline: false },
+            ],
+          });
+          if (pingRes.ok) {
+            appendMissionMessage(agent, {
+              sender: 'discord',
+              kind: 'discord_sync',
+              text: `Linked and announced launch in Discord (${agent.discordChannelLabel})`,
+              discordDelivered: true,
+            });
+            saveMissionsStore();
+          }
+        }
+
+        // Start running in the background without blocking creation
+        if (autoStart) {
+          void executeMissionStep(agent.id);
+        }
+
+        sendJson(res, 201, { ok: true, agent });
+        return;
+      }
+
+      if (method === 'DELETE') {
+        loadMissionsStore(true);
+        const id = parsedUrl.searchParams.get('id') || '';
+        const idx = missionAgents.findIndex((a) => a.id === id);
+        if (idx === -1) {
+          sendJson(res, 404, { error: 'Sub-agent not found' });
+          return;
+        }
+        missionAgents.splice(idx, 1);
+        saveMissionsStore();
+        sendJson(res, 200, { ok: true, deletedId: id });
+        return;
+      }
+    }
+
+    if (method === 'POST' && pathname === '/api/missions/action') {
+      loadMissionsStore(true);
+      const body = (await readJsonBody(req)) as {
+        id?: string;
+        action?: 'start' | 'pause' | 'resume' | 'step' | 'complete' | 'reset' | 'update_discord';
+        discordWebhookUrl?: string;
+        discordChannelLabel?: string;
+        discordMentionUserId?: string;
+      };
+      const agent = missionAgents.find((a) => a.id === body.id);
+      if (!agent) {
+        sendJson(res, 404, { error: 'Sub-agent not found' });
+        return;
+      }
+
+      if (typeof body.discordWebhookUrl === 'string') {
+        agent.discordWebhookUrl = body.discordWebhookUrl.trim();
+      }
+      if (typeof body.discordChannelLabel === 'string' && body.discordChannelLabel.trim()) {
+        agent.discordChannelLabel = body.discordChannelLabel.trim();
+      }
+      if (typeof body.discordMentionUserId === 'string') {
+        agent.discordMentionUserId = body.discordMentionUserId.trim();
+      }
+
+      const action = body.action || 'step';
+      if (action === 'update_discord') {
+        appendMissionMessage(agent, {
+          sender: 'system',
+          kind: 'discord_sync',
+          text: agent.discordWebhookUrl
+            ? `Updated Discord link (${agent.discordChannelLabel}).`
+            : 'Cleared Discord webhook link.',
+        });
+        saveMissionsStore();
+        sendJson(res, 200, { ok: true, agent });
+        return;
+      }
+      if (action === 'pause') {
+        agent.status = 'paused';
+        agent.nextRunAt = null;
+        appendMissionMessage(agent, {
+          sender: 'system',
+          kind: 'status',
+          text: 'Sub-agent paused by operator.',
+        });
+        saveMissionsStore();
+        sendJson(res, 200, { ok: true, agent });
+        return;
+      }
+
+      if (action === 'complete') {
+        agent.status = 'completed';
+        agent.pendingQuestion = null;
+        agent.nextRunAt = null;
+        appendMissionMessage(agent, {
+          sender: 'system',
+          kind: 'status',
+          text: 'Marked completed by operator.',
+        });
+        saveMissionsStore();
+        sendJson(res, 200, { ok: true, agent });
+        return;
+      }
+
+      if (action === 'reset') {
+        agent.stepCount = 0;
+        agent.status = 'paused';
+        agent.pendingQuestion = null;
+        agent.lastError = null;
+        agent.nextRunAt = null;
+        appendMissionMessage(agent, {
+          sender: 'system',
+          kind: 'status',
+          text: 'Reset step counter to 0.',
+        });
+        saveMissionsStore();
+        sendJson(res, 200, { ok: true, agent });
+        return;
+      }
+
+      if (action === 'start' || action === 'resume' || action === 'step') {
+        agent.status = 'running';
+        agent.pendingQuestion = null;
+        agent.nextRunAt = new Date().toISOString();
+        saveMissionsStore();
+        const updated = await executeMissionStep(agent.id);
+        sendJson(res, 200, { ok: true, agent: updated || agent });
+        return;
+      }
+
+      sendJson(res, 400, { error: `Unknown mission action: ${action}` });
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/missions/reply') {
+      const body = (await readJsonBody(req)) as {
+        id?: string;
+        message?: string;
+        source?: 'dashboard' | 'discord';
+        senderName?: string;
+        triggerNextStep?: boolean;
+      };
+      if (!body.id || !body.message) {
+        sendJson(res, 400, { error: 'id and message are required' });
+        return;
+      }
+      const result = await replyToMissionAgent({
+        id: body.id,
+        message: body.message,
+        source: body.source === 'discord' ? 'discord' : 'dashboard',
+        senderName: body.senderName,
+        triggerNextStep: body.triggerNextStep !== false,
+      });
+      sendJson(res, result.ok ? 200 : 404, result);
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/missions/discord-ping') {
+      loadMissionsStore(true);
+      const body = (await readJsonBody(req)) as { id?: string; customMessage?: string };
+      const agent = missionAgents.find((a) => a.id === body.id);
+      if (!agent) {
+        sendJson(res, 404, { error: 'Sub-agent not found' });
+        return;
+      }
+      const desc =
+        (body.customMessage || '').trim() ||
+        agent.pendingQuestion?.question ||
+        agent.lastSummary ||
+        agent.objective;
+      const resDiscord = await dispatchMissionToDiscord(agent, {
+        title: `📡 ${agent.name} (${agent.status.replace('_', ' ')})`,
+        description: desc,
+        color: agent.status === 'waiting_input' ? 0xf59e0b : 0x5865f2,
+        pingUser: agent.status === 'waiting_input',
+        fields: [
+          { name: 'Step', value: `${agent.stepCount}/${agent.maxSteps}`, inline: true },
+          { name: 'Reply via Discord', value: `\`!reply ${agent.id} <your input>\``, inline: true },
+        ],
+      });
+      if (resDiscord.ok) {
+        appendMissionMessage(agent, {
+          sender: 'discord',
+          kind: 'discord_sync',
+          text: `Manual Discord update pushed to ${agent.discordChannelLabel}`,
+          discordDelivered: true,
+        });
+        saveMissionsStore();
+      }
+      sendJson(res, resDiscord.ok ? 200 : 400, resDiscord);
+      return;
+    }
+
+    if (pathname === '/api/missions/tick') {
+      const result = await tickDueMissionAgents();
+      sendJson(res, 200, { ok: true, ...result }, { 'Cache-Control': 'no-store, no-cache, must-revalidate' });
       return;
     }
 

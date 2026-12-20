@@ -2,7 +2,7 @@ import 'dotenv/config';
 import express, { type Request, type Response } from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { handleApiRequest } from './api/index.ts';
+import { handleApiRequest, tickDueMissionAgents } from './api/index.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -39,6 +39,13 @@ async function startServer() {
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }
+
+  // Autonomous background worker for Mission Controller sub-agents
+  setInterval(() => {
+    void tickDueMissionAgents().catch(() => {
+      // Non-fatal background tick
+    });
+  }, 8000);
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`ClawMesh control plane listening on http://localhost:${PORT}`);

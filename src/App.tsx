@@ -13,6 +13,7 @@ import {
   Sparkles,
   Bell,
   Gauge,
+  Radar,
 } from 'lucide-react';
 import {
   INITIAL_QUOTAS,
@@ -33,9 +34,10 @@ import { OpenRouterModal } from './components/OpenRouterModal';
 import { TailmateInspector } from './components/TailmateInspector';
 import { DiscordCronManager } from './components/DiscordCronManager';
 import { FreeLlmHub } from './components/FreeLlmHub';
+import { MissionController } from './components/MissionController';
 import { generateOpenClawJson, generateVercelJson } from './utils/configGenerators';
 
-type NavTab = 'overview' | 'freellm' | 'tailmate' | 'discord-cron' | 'setup' | 'topology' | 'usage' | 'configs' | 'sandbox';
+type NavTab = 'overview' | 'missions' | 'freellm' | 'tailmate' | 'discord-cron' | 'setup' | 'topology' | 'usage' | 'configs' | 'sandbox';
 
 interface PersistedState {
   primaryProvider: InferenceProviderId;
@@ -73,6 +75,7 @@ const DEFAULT_STATE: PersistedState = {
 
 const NAV_ITEMS: Array<{ id: NavTab; label: string; Icon: typeof Layers }> = [
   { id: 'overview', label: 'Model Switcher', Icon: Layers },
+  { id: 'missions', label: 'Mission Control', Icon: Radar },
   { id: 'freellm', label: 'Models & API', Icon: Gauge },
   { id: 'tailmate', label: 'TailMate Logs', Icon: Terminal },
   { id: 'discord-cron', label: 'Discord & Cron', Icon: Bell },
@@ -693,6 +696,15 @@ export default function App() {
               }
               onNavigateTab={(t) => setActiveTab(t)}
               onOpenOpenRouterModal={() => setOpenRouterModalOpen(true)}
+            />
+          )}
+
+          {activeTab === 'missions' && (
+            <MissionController
+              models={liveModels}
+              primaryProvider={state.primaryProvider}
+              primaryModel={state.primaryModel}
+              onNavigateTab={(t) => setActiveTab(t)}
             />
           )}
 
