@@ -1135,12 +1135,27 @@ export interface MissionMessage {
   id: string;
   timestamp: string;
   sender: 'agent' | 'user' | 'discord' | 'system';
-  kind: 'output' | 'question' | 'input' | 'discord_sync' | 'status';
+  kind: 'output' | 'question' | 'input' | 'discord_sync' | 'status' | 'agent_handoff' | 'cron';
   text: string;
   options?: string[];
   modelUsed?: string;
   latencyMs?: number;
+  promptTokens?: number;
+  completionTokens?: number;
+  totalTokens?: number;
+  recipient?: string;
   discordDelivered?: boolean;
+}
+
+export interface MissionAgentUsage {
+  aiRequests: number;
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  totalLatencyMs: number;
+  failoverCount: number;
+  lastModelUsed: string;
+  modelsUsed: string[];
 }
 
 export interface MissionAgent {
@@ -1160,6 +1175,8 @@ export interface MissionAgent {
   discordChannelLabel: string;
   discordMentionUserId: string;
   discordMessageIds?: string[];
+  usage?: MissionAgentUsage;
+  createdCronIds?: string[];
   pendingQuestion: {
     id: string;
     question: string;
@@ -1298,6 +1315,7 @@ function saveMissionsStore() {
       JSON.stringify(
         {
           agents: missionAgents,
+          agentCreatedCrons: scheduledTasks.filter((t) => t.source === 'agent' || t.createdByAgentId),
           discordBridge: {
             ...discordBridge,
             processedDiscordMsgIds: discordBridge.processedDiscordMsgIds.slice(-200),
@@ -1327,6 +1345,7 @@ function loadMissionsStore(onlyIfChanged = false) {
       if (onlyIfChanged && mtimeMs <= lastMissionsMtimeMs) return;
       const parsed = JSON.parse(readFileSync(candidate, 'utf8')) as {
         agents?: MissionAgent[];
+        agentCreatedCrons?: ScheduledTask[];
         discordBridge?: Partial<DiscordBridgeStoreState>;
       };
       if (Array.isArray(parsed.agents)) {
@@ -1334,8 +1353,16 @@ function loadMissionsStore(onlyIfChanged = false) {
           ...a,
           discordChannelId: a.discordChannelId || '',
           discordMessageIds: Array.isArray(a.discordMessageIds) ? a.discordMessageIds : [],
+          createdCronIds: Array.isArray(a.createdCronIds) ? a.createdCronIds : [],
         }));
         missionAgents.splice(0, missionAgents.length, ...normalized);
+      }
+      if (Array.isArray(parsed.agentCreatedCrons)) {
+        for (const cron of parsed.agentCreatedCrons) {
+          if (cron?.id && !scheduledTasks.some((t) => t.id === cron.id)) {
+            scheduledTasks.push(cron);
+          }
+        }
       }
       if (parsed.discordBridge && typeof parsed.discordBridge === 'object') {
         const db = parsed.discordBridge;
@@ -1994,7 +2021,7 @@ export async function connectDiscordBot(params: {
       discordBridge.gatewayError = null;
     }
 
-    // Best-effort register Discord slash commands (/spawn, /reply, /agents, /ask)
+    // Best-effort register Discord slash commands (/spawn, /reply, /agents, /crons, /ask)
     void timedFetch(
       `https://discord.com/api/v10/applications/${me.id}/commands`,
       {
@@ -2023,7 +2050,11 @@ export async function connectDiscordBot(params: {
           },
           {
             name: 'agents',
-            description: 'List active sub-agents and status',
+            description: 'List active sub-agents, interactions, and AI usage',
+          },
+          {
+            name: 'crons',
+            description: 'Show cron jobs created by agents or system',
           },
           {
             name: 'ask',
@@ -2338,9 +2369,9 @@ function parseMissionStepOutput(rawText: string): {
   summary: string;
   question: string;
   options: string[];
+  createCron?: { name: string; scheduleValue: string; prompt?: string } | null;
 } {
   const cleaned = rawText.trim();
-  // Try JSON object extraction first
   const jsonMatch = cleaned.match(/\{[\s\S]*\}/);
   if (jsonMatch) {
     try {
@@ -2351,6 +2382,7 @@ function parseMissionStepOutput(rawText: string): {
         output?: string;
         question?: string;
         options?: unknown[];
+        createCron?: { name?: string; scheduleValue?: string; prompt?: string } | null;
       };
       const rawAction = String(parsed.action || parsed.status || '').toLowerCase();
       const action: 'progress' | 'ask_input' | 'completed' =
@@ -2364,7 +2396,15 @@ function parseMissionStepOutput(rawText: string): {
       const options = Array.isArray(parsed.options)
         ? parsed.options.map((o) => String(o).trim()).filter(Boolean).slice(0, 4)
         : [];
-      return { action, summary, question, options };
+      const createCron =
+        parsed.createCron && typeof parsed.createCron === 'object' && parsed.createCron.name
+          ? {
+              name: String(parsed.createCron.name).trim().slice(0, 80),
+              scheduleValue: String(parsed.createCron.scheduleValue || '15m').trim().slice(0, 24),
+              prompt: parsed.createCron.prompt ? String(parsed.createCron.prompt).trim().slice(0, 300) : undefined,
+            }
+          : null;
+      return { action, summary, question, options, createCron };
     } catch {
       // fall through to text heuristics
     }
@@ -2377,6 +2417,7 @@ function parseMissionStepOutput(rawText: string): {
     summary: cleaned.replace(/(?:NEEDS_INPUT|QUESTION|ASK_USER)\s*:\s*.+/i, '').trim() || cleaned,
     question: questionLine ? questionLine[1].trim() : '',
     options: [],
+    createCron: null,
   };
 }
 
@@ -2390,6 +2431,10 @@ async function runMissionCompletionWithFailover(
   providerId: string;
   modelId: string;
   latencyMs: number;
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  failover: boolean;
   error?: string;
 }> {
   const ranked = getRankedRouteCandidates();
@@ -2406,7 +2451,9 @@ async function runMissionCompletionWithFailover(
   ].slice(0, 5);
 
   const errors: string[] = [];
+  let attemptIndex = 0;
   for (const candidate of queue) {
+    attemptIndex += 1;
     const targets = resolveProviderTargets(candidate.providerId);
     const t = targets.find((x) => x.configured);
     if (!t) continue;
@@ -2442,9 +2489,22 @@ async function runMissionCompletionWithFailover(
       if (upstream.ok) {
         const data = (await upstream.json()) as {
           choices?: Array<{ message?: { content?: string } }>;
+          usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
         };
         const content = data.choices?.[0]?.message?.content?.trim() || '';
         if (content) {
+          const promptTokens =
+            typeof data.usage?.prompt_tokens === 'number'
+              ? data.usage.prompt_tokens
+              : Math.max(1, Math.ceil((systemPrompt.length + userPrompt.length) / 4));
+          const completionTokens =
+            typeof data.usage?.completion_tokens === 'number'
+              ? data.usage.completion_tokens
+              : Math.max(1, Math.ceil(content.length / 4));
+          const totalTokens =
+            typeof data.usage?.total_tokens === 'number'
+              ? data.usage.total_tokens
+              : promptTokens + completionTokens;
           recordModelOutcome({
             providerId: candidate.providerId,
             modelId: candidate.modelId,
@@ -2457,6 +2517,10 @@ async function runMissionCompletionWithFailover(
             providerId: candidate.providerId,
             modelId: candidate.modelId,
             latencyMs,
+            promptTokens,
+            completionTokens,
+            totalTokens,
+            failover: attemptIndex > 1 || candidate.modelId !== agent.modelId,
           };
         }
       } else {
@@ -2480,6 +2544,10 @@ async function runMissionCompletionWithFailover(
     providerId: agent.providerId,
     modelId: agent.modelId,
     latencyMs: 0,
+    promptTokens: 0,
+    completionTokens: 0,
+    totalTokens: 0,
+    failover: false,
     error:
       errors.length > 0
         ? errors.join('; ')
@@ -2579,13 +2647,66 @@ export async function executeMissionStep(agentId: string): Promise<MissionAgent 
     agent.lastSummary = parsed.summary;
 
     const routedModel = `${llm.providerId}/${llm.modelId}`;
+    // Accumulate real AI usage on the agent
+    const prevUsage: MissionAgentUsage = agent.usage || {
+      aiRequests: 0,
+      promptTokens: 0,
+      completionTokens: 0,
+      totalTokens: 0,
+      totalLatencyMs: 0,
+      failoverCount: 0,
+      lastModelUsed: routedModel,
+      modelsUsed: [],
+    };
+    const modelSet = new Set(prevUsage.modelsUsed);
+    modelSet.add(routedModel);
+    agent.usage = {
+      aiRequests: prevUsage.aiRequests + 1,
+      promptTokens: prevUsage.promptTokens + llm.promptTokens,
+      completionTokens: prevUsage.completionTokens + llm.completionTokens,
+      totalTokens: prevUsage.totalTokens + llm.totalTokens,
+      totalLatencyMs: prevUsage.totalLatencyMs + llm.latencyMs,
+      failoverCount: prevUsage.failoverCount + (llm.failover ? 1 : 0),
+      lastModelUsed: routedModel,
+      modelsUsed: [...modelSet],
+    };
+
     appendMissionMessage(agent, {
       sender: 'agent',
       kind: 'output',
       text: parsed.summary,
       modelUsed: routedModel,
       latencyMs: llm.latencyMs,
+      promptTokens: llm.promptTokens,
+      completionTokens: llm.completionTokens,
+      totalTokens: llm.totalTokens,
+      recipient: agent.discordChannelLabel || 'Discord',
     });
+
+    // If the agent created a cron task, register and attribute it
+    if (parsed.createCron?.name) {
+      const newCron: ScheduledTask = {
+        id: `task-agent-${Date.now().toString(36)}`,
+        name: parsed.createCron.name,
+        scheduleType: 'interval',
+        scheduleValue: parsed.createCron.scheduleValue || '15m',
+        action: 'prompt_run',
+        prompt: parsed.createCron.prompt || agent.objective,
+        enabled: true,
+        createdAt: new Date().toISOString(),
+        createdBy: agent.name,
+        createdByAgentId: agent.id,
+        source: 'agent',
+        lastResult: `Created by sub-agent ${agent.name} (${agent.id})`,
+      };
+      scheduledTasks.unshift(newCron);
+      agent.createdCronIds = [...(agent.createdCronIds || []), newCron.id];
+      appendMissionMessage(agent, {
+        sender: 'system',
+        kind: 'cron',
+        text: `Created cron "${newCron.name}" (${newCron.scheduleValue})`,
+      });
+    }
 
     const reachedCap = agent.stepCount >= agent.maxSteps;
     const shouldAskInput =
@@ -2789,6 +2910,8 @@ export interface ScheduledTask {
   enabled: boolean;
   createdAt: string;
   createdBy?: string;
+  createdByAgentId?: string;
+  source?: 'system' | 'discord' | 'agent' | 'ui';
   nextRunAt?: string;
   lastRunAt?: string;
   lastResult?: string;
@@ -4793,6 +4916,8 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
 
       const interaction = JSON.parse(rawBody || '{}') as {
         type?: number;
+        application_id?: string;
+        token?: string;
         channel_id?: string;
         member?: { user?: { id?: string; username?: string } };
         user?: { id?: string; username?: string };
@@ -4808,6 +4933,34 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
         return;
       }
 
+      const scheduleDeferredWork = (fn: () => Promise<void>) => {
+        const work = fn().catch(() => {
+          // Non-fatal background error
+        });
+        try {
+          const ctxSym = Symbol.for('@vercel/request-context');
+          const reqCtx = (globalThis as Record<symbol, { get?: () => { waitUntil?: (p: Promise<unknown>) => void } }>)[ctxSym]?.get?.();
+          if (reqCtx && typeof reqCtx.waitUntil === 'function') {
+            reqCtx.waitUntil(work);
+          }
+        } catch {
+          // Non-Vercel runtime executes promise directly
+        }
+      };
+
+      const patchDiscordDeferredReply = async (content: string) => {
+        if (!interaction.application_id || !interaction.token) return;
+        await timedFetch(
+          `https://discord.com/api/v10/webhooks/${interaction.application_id}/${interaction.token}/messages/@original`,
+          {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ content: content.slice(0, 1950) }),
+          },
+          8000
+        ).catch(() => {});
+      };
+
       if (interaction.type === 2 && interaction.data?.name) {
         const cmd = interaction.data.name;
         const opts = new Map((interaction.data.options || []).map((o) => [o.name, String(o.value || '')]));
@@ -4815,107 +4968,129 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
         const authorId = interaction.member?.user?.id || interaction.user?.id || '';
         const chId = interaction.channel_id || discordBridge.defaultChannelId || '';
 
+        // Instant commands (< 3s guaranteed — never times out)
         if (cmd === 'agents') {
           loadMissionsStore(true);
           const text =
             missionAgents.length === 0
               ? 'No sub-agents yet. Run `/spawn` to create one!'
               : missionAgents
-                  .slice(0, 6)
-                  .map((a) => `• **${a.name}** (\`${a.id}\`) — ${a.status} (${a.stepCount}/${a.maxSteps})`)
+                  .slice(0, 8)
+                  .map((a) => {
+                    const tokens = a.usage?.totalTokens ?? 0;
+                    return `• **${a.name}** (\`${a.id}\`) — ${a.status} · ${a.stepCount}/${a.maxSteps} steps · ${tokens} tokens`;
+                  })
                   .join('\n');
           sendJson(res, 200, { type: 4, data: { content: text } });
           return;
         }
 
+        if (cmd === 'crons') {
+          loadMissionsStore(true);
+          const agentCrons = scheduledTasks.filter((t) => t.source === 'agent' || t.createdByAgentId);
+          const text =
+            agentCrons.length === 0
+              ? `No cron jobs created by agents yet. (${scheduledTasks.length} system cron(s) active.)`
+              : agentCrons
+                  .slice(0, 8)
+                  .map((c) => `• **${c.name}** — every \`${c.scheduleValue}\` by ${c.createdBy || 'Agent'} (${c.enabled ? 'enabled' : 'paused'})`)
+                  .join('\n');
+          sendJson(res, 200, { type: 4, data: { content: text } });
+          return;
+        }
+
+        // Slow LLM commands: respond immediately with DEFERRED (type 5) so Discord NEVER shows "The application did not respond"
         if (cmd === 'spawn') {
-          const obj = (opts.get('objective') || '').trim();
-          const parsedSpawn = parseDiscordSpawnValues(obj);
-          if (opts.get('name')) parsedSpawn.name = opts.get('name')!.slice(0, 60);
-          const modeOpt = opts.get('mode');
-          if (modeOpt === 'every_step' || modeOpt === 'autonomous' || modeOpt === 'auto') {
-            parsedSpawn.inputMode = modeOpt;
-          }
-          const created = await createSubAgentFromDiscordValues({
-            ...parsedSpawn,
-            channelId: chId,
-            senderName: sender,
-            authorId,
-            runStepNow: true,
-          });
-          sendJson(res, 200, {
-            type: 4,
-            data: {
-              content: `🚀 Created sub-agent **${created.name}** (\`${created.id}\`).\nLatest update: ${created.lastSummary}`,
-            },
+          sendJson(res, 200, { type: 5 });
+          scheduleDeferredWork(async () => {
+            const obj = (opts.get('objective') || '').trim();
+            const parsedSpawn = parseDiscordSpawnValues(obj);
+            if (opts.get('name')) parsedSpawn.name = opts.get('name')!.slice(0, 60);
+            const modeOpt = opts.get('mode');
+            if (modeOpt === 'every_step' || modeOpt === 'autonomous' || modeOpt === 'auto') {
+              parsedSpawn.inputMode = modeOpt;
+            }
+            const created = await createSubAgentFromDiscordValues({
+              ...parsedSpawn,
+              channelId: chId,
+              senderName: sender,
+              authorId,
+              runStepNow: true,
+            });
+            await patchDiscordDeferredReply(
+              `Created sub-agent **${created.name}** (\`${created.id}\`).\nLatest update: ${created.lastSummary}`
+            );
           });
           return;
         }
 
         if (cmd === 'reply') {
-          const msgText = (opts.get('message') || '').trim();
-          const target =
-            opts.get('agent') ||
-            missionAgents.find((a) => a.status === 'waiting_input')?.id ||
-            missionAgents.find((a) => a.status === 'running')?.id ||
-            missionAgents[0]?.id ||
-            '';
-          if (!target) {
-            sendJson(res, 200, { type: 4, data: { content: 'No active sub-agent found. Use `/spawn` first!' } });
-            return;
-          }
-          const r = await replyToMissionAgent({
-            id: target,
-            message: msgText,
-            source: 'discord',
-            senderName: sender,
-            triggerNextStep: true,
-          });
-          sendJson(res, 200, {
-            type: 4,
-            data: {
-              content: r.ok
+          sendJson(res, 200, { type: 5 });
+          scheduleDeferredWork(async () => {
+            loadMissionsStore(true);
+            const msgText = (opts.get('message') || '').trim();
+            const target =
+              opts.get('agent') ||
+              missionAgents.find((a) => a.status === 'waiting_input')?.id ||
+              missionAgents.find((a) => a.status === 'running')?.id ||
+              missionAgents[0]?.id ||
+              '';
+            if (!target) {
+              await patchDiscordDeferredReply('No active sub-agent found. Use `/spawn` first.');
+              return;
+            }
+            const r = await replyToMissionAgent({
+              id: target,
+              message: msgText,
+              source: 'discord',
+              senderName: sender,
+              triggerNextStep: true,
+            });
+            await patchDiscordDeferredReply(
+              r.ok
                 ? `Delivered to **${r.agent?.name}**: ${r.agent?.lastSummary}`
-                : r.error || 'Failed to reply.',
-            },
+                : r.error || 'Failed to reply.'
+            );
           });
           return;
         }
 
         if (cmd === 'ask') {
-          const prompt = (opts.get('prompt') || '').trim();
-          const direct = await runMissionCompletionWithFailover(
-            {
-              id: 'slash-ask',
-              name: 'OpenClaw',
-              role: 'Discord Assistant',
-              objective: prompt,
-              providerId: activeRouting.primaryProvider as MissionAgent['providerId'],
-              modelId: activeRouting.primaryModel,
-              intervalSec: 30,
-              maxSteps: 1,
-              stepCount: 0,
-              inputMode: 'autonomous',
-              status: 'running',
-              discordWebhookUrl: '',
-              discordChannelId: chId,
-              discordChannelLabel: '#general',
-              discordMentionUserId: '',
-              pendingQuestion: null,
-              messages: [],
-              lastSummary: '',
-              lastError: null,
-              lastRunAt: null,
-              nextRunAt: null,
-              createdAt: '',
-              updatedAt: '',
-            },
-            'You are OpenClaw assistant in Discord. Reply clearly and concisely.',
-            prompt
-          );
-          sendJson(res, 200, {
-            type: 4,
-            data: { content: direct.ok ? direct.text.slice(0, 1900) : direct.error || 'Model unavailable' },
+          sendJson(res, 200, { type: 5 });
+          scheduleDeferredWork(async () => {
+            const prompt = (opts.get('prompt') || '').trim();
+            const direct = await runMissionCompletionWithFailover(
+              {
+                id: 'slash-ask',
+                name: 'OpenClaw',
+                role: 'Discord Assistant',
+                objective: prompt,
+                providerId: activeRouting.primaryProvider as MissionAgent['providerId'],
+                modelId: activeRouting.primaryModel,
+                intervalSec: 30,
+                maxSteps: 1,
+                stepCount: 0,
+                inputMode: 'autonomous',
+                status: 'running',
+                discordWebhookUrl: '',
+                discordChannelId: chId,
+                discordChannelLabel: '#general',
+                discordMentionUserId: '',
+                pendingQuestion: null,
+                messages: [],
+                lastSummary: '',
+                lastError: null,
+                lastRunAt: null,
+                nextRunAt: null,
+                createdAt: '',
+                updatedAt: '',
+              },
+              'You are OpenClaw assistant in Discord. Reply clearly and concisely.',
+              prompt
+            );
+            await patchDiscordDeferredReply(
+              direct.ok ? direct.text.slice(0, 1900) : direct.error || 'Model unavailable'
+            );
           });
           return;
         }
@@ -5444,6 +5619,103 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
         const agents = [...missionAgents].sort(
           (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
         );
+
+        // Build chronological interaction stream across all agents + Discord
+        const interactions = agents
+          .flatMap((agent) =>
+            agent.messages.map((m) => ({
+              id: m.id,
+              agentId: agent.id,
+              agentName: agent.name,
+              channelLabel: agent.discordChannelLabel || '#general',
+              timestamp: m.timestamp,
+              sender: m.sender,
+              fromLabel:
+                m.sender === 'agent'
+                  ? agent.name
+                  : m.sender === 'discord'
+                  ? 'Discord'
+                  : m.sender === 'user'
+                  ? 'Operator'
+                  : 'System',
+              toLabel:
+                m.recipient ||
+                (m.sender === 'agent'
+                  ? agent.discordChannelLabel || 'Discord'
+                  : agent.name),
+              kind: m.kind,
+              text: m.text,
+              modelUsed: m.modelUsed || '',
+              latencyMs: m.latencyMs || 0,
+              promptTokens: m.promptTokens || 0,
+              completionTokens: m.completionTokens || 0,
+              totalTokens: m.totalTokens || 0,
+            }))
+          )
+          .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+
+        // Aggregate real AI usage across agents + gateway model telemetry
+        const modelUsageMap = new Map<
+          string,
+          { model: string; requests: number; promptTokens: number; completionTokens: number; totalTokens: number; avgLatencyMs: number; _latSum: number }
+        >();
+        const byAgent = agents.map((a) => {
+          const u = a.usage;
+          const requests = u?.aiRequests || a.stepCount || 0;
+          const promptTokens = u?.promptTokens || 0;
+          const completionTokens = u?.completionTokens || 0;
+          const totalTokens = u?.totalTokens || 0;
+          const totalLatencyMs = u?.totalLatencyMs || 0;
+          const modelKey = u?.lastModelUsed || `${a.providerId}/${a.modelId}`;
+          const prev = modelUsageMap.get(modelKey) || {
+            model: modelKey,
+            requests: 0,
+            promptTokens: 0,
+            completionTokens: 0,
+            totalTokens: 0,
+            avgLatencyMs: 0,
+            _latSum: 0,
+          };
+          prev.requests += requests;
+          prev.promptTokens += promptTokens;
+          prev.completionTokens += completionTokens;
+          prev.totalTokens += totalTokens;
+          prev._latSum += totalLatencyMs;
+          prev.avgLatencyMs = prev.requests > 0 ? Math.round(prev._latSum / prev.requests) : 0;
+          modelUsageMap.set(modelKey, prev);
+          return {
+            agentId: a.id,
+            agentName: a.name,
+            status: a.status,
+            model: modelKey,
+            requests,
+            promptTokens,
+            completionTokens,
+            totalTokens,
+            avgLatencyMs: requests > 0 ? Math.round(totalLatencyMs / requests) : 0,
+            failoverCount: u?.failoverCount || 0,
+            cronsCreated: (a.createdCronIds || []).length,
+          };
+        });
+
+        const totalRequests = byAgent.reduce((s, r) => s + r.requests, 0);
+        const promptTokens = byAgent.reduce((s, r) => s + r.promptTokens, 0);
+        const completionTokens = byAgent.reduce((s, r) => s + r.completionTokens, 0);
+        const totalTokens = byAgent.reduce((s, r) => s + r.totalTokens, 0);
+        const totalLatSum = agents.reduce((s, a) => s + (a.usage?.totalLatencyMs || 0), 0);
+        const failoverCount = byAgent.reduce((s, r) => s + r.failoverCount, 0);
+
+        const byModel = [...modelUsageMap.values()]
+          .map(({ _latSum: _ignored, ...rest }) => rest)
+          .sort((a, b) => b.totalTokens - a.totalTokens || b.requests - a.requests);
+
+        const agentCreatedTasks = scheduledTasks.filter(
+          (t) =>
+            t.source === 'agent' ||
+            Boolean(t.createdByAgentId) ||
+            (t.createdBy && t.createdBy !== 'System')
+        );
+
         sendJson(
           res,
           200,
@@ -5460,6 +5732,28 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
                   Boolean(a.discordWebhookUrl.trim()) ||
                   Boolean((a.discordChannelId || discordBridge.defaultChannelId).trim() && getActiveDiscordBotToken())
               ).length,
+              totalInteractions: interactions.length,
+              discordInteractions: interactions.filter((i) => i.sender === 'discord' || i.kind === 'discord_sync').length,
+              agentToAgentCount: interactions.filter((i) => i.kind === 'agent_handoff').length,
+            },
+            aiUsage: {
+              totalRequests,
+              promptTokens,
+              completionTokens,
+              totalTokens,
+              avgLatencyMs: totalRequests > 0 ? Math.round(totalLatSum / totalRequests) : 0,
+              failoverCount,
+              gatewayTotalRouted: freeLlmTotalRouted,
+              gatewayFailovers: freeLlmFailoversTriggered,
+              byModel,
+              byAgent,
+            },
+            interactions: interactions.slice(0, 120),
+            crons: {
+              total: scheduledTasks.length,
+              agentCreatedCount: agentCreatedTasks.length,
+              systemCount: scheduledTasks.length - agentCreatedTasks.length,
+              tasks: scheduledTasks,
             },
             serverRunnerActive: !process.env.VERCEL,
             discordBridge: getPublicDiscordBridgeStatus(),
