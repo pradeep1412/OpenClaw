@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 
 export interface TunnelNode {
   id: string;
@@ -171,7 +172,79 @@ export function recordTailmateLog(entry: Omit<TailmateLogEntry, 'id' | 'timestam
 // ---------------------------------------------------------------------------
 
 export type FreeLlmStrategy = 'manual' | 'balanced' | 'fastest' | 'smartest' | 'reliable';
-export type VirtualModelAlias = 'auto' | 'balanced' | 'fast' | 'smart' | 'reliable';
+export type VirtualModelAlias =
+  | 'auto'
+  | 'balanced'
+  | 'fast'
+  | 'smart'
+  | 'reliable'
+  | 'auto:balanced'
+  | 'auto:fast'
+  | 'auto:smart'
+  | 'auto:reliable';
+
+export type TokenScope = 'all' | 'balanced' | 'fastest' | 'smartest' | 'reliable';
+
+export interface GatewayTokenRecord {
+  id: string;
+  label: string;
+  tokenHash: string;
+  maskedToken: string;
+  allowedScope: TokenScope;
+  rpmLimit: number;
+  dailyTokenBudget: number;
+  enabled: boolean;
+  createdAt: string;
+  lastUsedAt: string | null;
+  lastRoute: string | null;
+  requestsCount: number;
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  recentTimestamps: number[];
+}
+
+export interface GatewayTokenPublic {
+  id: string;
+  label: string;
+  maskedToken: string;
+  allowedScope: TokenScope;
+  rpmLimit: number;
+  dailyTokenBudget: number;
+  enabled: boolean;
+  createdAt: string;
+  lastUsedAt: string | null;
+  lastRoute: string | null;
+  requestsCount: number;
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+}
+
+export interface CustomFallbackChain {
+  id: string;
+  name: string;
+  description: string;
+  models: string[]; // model IDs in preferred fallback order
+  createdAt: string;
+}
+
+export interface GatewayRouteTrace {
+  id: string;
+  timestamp: string;
+  endpoint: string;
+  requestedModel: string;
+  routedVia: string;
+  providerId: string;
+  modelId: string;
+  tokenLabel: string;
+  status: number;
+  latencyMs: number;
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  recoveredByFallback: boolean;
+}
 
 export interface ModelTelemetry {
   modelId: string;
@@ -239,12 +312,274 @@ const VIRTUAL_ALIASES: Array<{ id: VirtualModelAlias; strategy: FreeLlmStrategy;
   { id: 'fast', strategy: 'fastest', description: 'Prioritizes lowest measured TTFT latency and fast flash weights' },
   { id: 'smart', strategy: 'smartest', description: 'Prioritizes highest reasoning & coding capability tier (120B/70B/R1/4o)' },
   { id: 'reliable', strategy: 'reliable', description: 'Prioritizes highest success rate and zero-cooldown uptime' },
+  { id: 'auto:balanced', strategy: 'balanced', description: 'Namespaced balanced routing profile' },
+  { id: 'auto:fast', strategy: 'fastest', description: 'Namespaced lowest-latency routing profile' },
+  { id: 'auto:smart', strategy: 'smartest', description: 'Namespaced highest-capability routing profile' },
+  { id: 'auto:reliable', strategy: 'reliable', description: 'Namespaced highest-reliability routing profile' },
 ];
 
 let activeFreeLlmStrategy: FreeLlmStrategy = 'balanced';
+let gatewayAuthMode: 'optional' | 'required' = 'optional';
 let freeLlmTotalRouted = 0;
 let freeLlmFailoversTriggered = 0;
+let freeLlmTotalPromptTokens = 0;
+let freeLlmTotalCompletionTokens = 0;
+let freeLlmTotalRateLimitsCaught = 0;
 const modelTelemetryMap = new Map<string, ModelTelemetry>();
+const gatewayTokens: GatewayTokenRecord[] = [];
+const gatewayRouteTraces: GatewayRouteTrace[] = [];
+const MAX_ROUTE_TRACES = 60;
+
+const providerAnalyticsMap = new Map<
+  string,
+  { requests: number; successes: number; errors: number; rateLimits: number; promptTokens: number; completionTokens: number; latencySumMs: number }
+>();
+
+const customFallbackChains: CustomFallbackChain[] = [
+  {
+    id: 'coding-fast',
+    name: 'coding-fast',
+    description: 'Low-latency coding cascade favoring fast Nemotron Lightning, Mistral Large 4, and Qwen Coder.',
+    models: [
+      'nvidia/nemotron-3.5-lightning-30b-a3b',
+      'mistralai/mistral-large-4-1t-a52b',
+      'qwen2.5-coder:32b-instruct-q4_K_M',
+    ],
+    createdAt: new Date().toISOString(),
+  },
+  {
+    id: 'reasoning-pro',
+    name: 'reasoning-pro',
+    description: 'Deep reasoning chain cascading through DeepSeek R1 pools and Nemotron 120B.',
+    models: [
+      'deepseek/deepseek-r1:free',
+      'DeepSeek-R1',
+      'nvidia/nemotron-3.5-super-vl-120b-a12b',
+    ],
+    createdAt: new Date().toISOString(),
+  },
+];
+
+function hashGatewayToken(rawToken: string): string {
+  return createHash('sha256').update(rawToken).digest('hex');
+}
+
+function safeHashEqual(aHex: string, bHex: string): boolean {
+  const aBuf = Buffer.from(aHex, 'utf8');
+  const bBuf = Buffer.from(bHex, 'utf8');
+  if (aBuf.length !== bBuf.length) return false;
+  return timingSafeEqual(aBuf, bBuf);
+}
+
+function generateGatewayPlaintextToken(): { raw: string; hash: string; masked: string } {
+  const entropy = randomBytes(24).toString('base64url');
+  const raw = `freellmapi-${entropy}`;
+  const hash = hashGatewayToken(raw);
+  const masked = `${raw.slice(0, 15)}...${raw.slice(-4)}`;
+  return { raw, hash, masked };
+}
+
+function toPublicToken(t: GatewayTokenRecord): GatewayTokenPublic {
+  return {
+    id: t.id,
+    label: t.label,
+    maskedToken: t.maskedToken,
+    allowedScope: t.allowedScope,
+    rpmLimit: t.rpmLimit,
+    dailyTokenBudget: t.dailyTokenBudget,
+    enabled: t.enabled,
+    createdAt: t.createdAt,
+    lastUsedAt: t.lastUsedAt,
+    lastRoute: t.lastRoute,
+    requestsCount: t.requestsCount,
+    promptTokens: t.promptTokens,
+    completionTokens: t.completionTokens,
+    totalTokens: t.totalTokens,
+  };
+}
+
+function extractGatewayTokenFromRequest(req: ApiRequest): string {
+  const authHeader = req.headers['authorization'];
+  if (typeof authHeader === 'string' && /^bearer\s+/i.test(authHeader.trim())) {
+    return authHeader.trim().replace(/^bearer\s+/i, '').trim();
+  }
+  const xApiKey = req.headers['x-api-key'];
+  if (typeof xApiKey === 'string' && xApiKey.trim()) {
+    return xApiKey.trim();
+  }
+  return '';
+}
+
+function verifyGatewayRequestAuth(req: ApiRequest, requestedStrategy: FreeLlmStrategy): {
+  ok: true;
+  tokenRecord: GatewayTokenRecord | null;
+  tokenLabel: string;
+} | {
+  ok: false;
+  status: number;
+  code: string;
+  message: string;
+} {
+  const presented = extractGatewayTokenFromRequest(req);
+
+  if (!presented) {
+    if (gatewayAuthMode === 'required') {
+      return {
+        ok: false,
+        status: 401,
+        code: 'missing_api_key',
+        message: 'Missing API token. Supply Authorization: Bearer freellmapi-... or x-api-key header.',
+      };
+    }
+    return { ok: true, tokenRecord: null, tokenLabel: 'open-access' };
+  }
+
+  // Allow server-side master env token if configured
+  const masterCandidates = [
+    process.env.FREELLM_API_TOKEN || '',
+    process.env.OPENCLAW_GATEWAY_SECRET || '',
+  ].filter(Boolean);
+  const presentedHash = hashGatewayToken(presented);
+
+  for (const master of masterCandidates) {
+    if (safeHashEqual(presentedHash, hashGatewayToken(master))) {
+      return { ok: true, tokenRecord: null, tokenLabel: 'env-master-token' };
+    }
+  }
+
+  // Match against issued hashed gateway tokens
+  const matched = gatewayTokens.find((t) => safeHashEqual(presentedHash, t.tokenHash));
+  if (!matched) {
+    // Only reject unknown tokens if auth is required OR the caller presented a freellmapi-* token
+    if (gatewayAuthMode === 'required' || presented.startsWith('freellmapi-')) {
+      return {
+        ok: false,
+        status: 401,
+        code: 'invalid_api_key',
+        message: 'Invalid or revoked FreeLLM API token.',
+      };
+    }
+    return { ok: true, tokenRecord: null, tokenLabel: 'external-placeholder' };
+  }
+
+  if (!matched.enabled) {
+    return {
+      ok: false,
+      status: 401,
+      code: 'token_disabled',
+      message: `API token "${matched.label}" is currently paused.`,
+    };
+  }
+
+  if (matched.allowedScope !== 'all' && matched.allowedScope !== requestedStrategy) {
+    return {
+      ok: false,
+      status: 403,
+      code: 'scope_denied',
+      message: `API token "${matched.label}" is scoped to "${matched.allowedScope}" and cannot invoke "${requestedStrategy}".`,
+    };
+  }
+
+  if (matched.dailyTokenBudget > 0 && matched.totalTokens >= matched.dailyTokenBudget) {
+    return {
+      ok: false,
+      status: 429,
+      code: 'token_budget_exceeded',
+      message: `API token "${matched.label}" exceeded its daily token budget (${matched.dailyTokenBudget.toLocaleString()} tokens).`,
+    };
+  }
+
+  const now = Date.now();
+  matched.recentTimestamps = matched.recentTimestamps.filter((ts) => now - ts < 60_000);
+  if (matched.rpmLimit > 0 && matched.recentTimestamps.length >= matched.rpmLimit) {
+    return {
+      ok: false,
+      status: 429,
+      code: 'token_rate_limited',
+      message: `API token "${matched.label}" exceeded its rate limit (${matched.rpmLimit} RPM).`,
+    };
+  }
+  matched.recentTimestamps.push(now);
+
+  return { ok: true, tokenRecord: matched, tokenLabel: matched.label };
+}
+
+function recordGatewayAnalytics(params: {
+  endpoint: string;
+  requestedModel: string;
+  providerId: string;
+  modelId: string;
+  tokenRecord: GatewayTokenRecord | null;
+  tokenLabel: string;
+  status: number;
+  latencyMs: number;
+  promptTokens: number;
+  completionTokens: number;
+  recoveredByFallback: boolean;
+}) {
+  const totalTokens = params.promptTokens + params.completionTokens;
+  const routedVia = `${params.providerId}/${params.modelId}`;
+
+  if (params.status >= 200 && params.status < 300) {
+    freeLlmTotalPromptTokens += params.promptTokens;
+    freeLlmTotalCompletionTokens += params.completionTokens;
+  }
+  if (params.status === 429) {
+    freeLlmTotalRateLimitsCaught += 1;
+  }
+
+  const prev = providerAnalyticsMap.get(params.providerId) || {
+    requests: 0,
+    successes: 0,
+    errors: 0,
+    rateLimits: 0,
+    promptTokens: 0,
+    completionTokens: 0,
+    latencySumMs: 0,
+  };
+  prev.requests += 1;
+  if (params.status >= 200 && params.status < 300) {
+    prev.successes += 1;
+    prev.promptTokens += params.promptTokens;
+    prev.completionTokens += params.completionTokens;
+    prev.latencySumMs += params.latencyMs;
+  } else {
+    prev.errors += 1;
+    if (params.status === 429) prev.rateLimits += 1;
+  }
+  providerAnalyticsMap.set(params.providerId, prev);
+
+  if (params.tokenRecord) {
+    params.tokenRecord.requestsCount += 1;
+    params.tokenRecord.lastUsedAt = new Date().toISOString();
+    params.tokenRecord.lastRoute = routedVia;
+    if (params.status >= 200 && params.status < 300) {
+      params.tokenRecord.promptTokens += params.promptTokens;
+      params.tokenRecord.completionTokens += params.completionTokens;
+      params.tokenRecord.totalTokens += totalTokens;
+    }
+  }
+
+  gatewayRouteTraces.unshift({
+    id: `tr-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+    timestamp: new Date().toISOString(),
+    endpoint: params.endpoint,
+    requestedModel: params.requestedModel,
+    routedVia,
+    providerId: params.providerId,
+    modelId: params.modelId,
+    tokenLabel: params.tokenLabel,
+    status: params.status,
+    latencyMs: params.latencyMs,
+    promptTokens: params.promptTokens,
+    completionTokens: params.completionTokens,
+    totalTokens,
+    recoveredByFallback: params.recoveredByFallback,
+  });
+  if (gatewayRouteTraces.length > MAX_ROUTE_TRACES) {
+    gatewayRouteTraces.length = MAX_ROUTE_TRACES;
+  }
+}
 
 const keyCursorMap: Record<'nvidia' | 'github' | 'openrouter', number> = {
   nvidia: 0,
@@ -2190,7 +2525,9 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
       sendJson(res, 200, {
         strategy: activeFreeLlmStrategy,
         viewStrategy,
+        authMode: gatewayAuthMode,
         virtualAliases: VIRTUAL_ALIASES,
+        customChains: customFallbackChains,
         rankedModels,
         activeCooldowns,
         keyPools: getKeyPoolSummaries(),
@@ -2201,14 +2538,210 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
           healthyModels: healthyModels.length,
           totalModels: rankedModels.length,
           avgCompositeLatencyMs,
+          totalPromptTokens: freeLlmTotalPromptTokens,
+          totalCompletionTokens: freeLlmTotalCompletionTokens,
+          totalTokens: freeLlmTotalPromptTokens + freeLlmTotalCompletionTokens,
+          rateLimitsCaught: freeLlmTotalRateLimitsCaught,
+          activeTokensCount: gatewayTokens.filter((t) => t.enabled).length,
         },
         endpoints: {
           openaiModels: '/v1/models',
           openaiChat: '/v1/chat/completions',
+          openaiResponses: '/v1/responses',
+          openaiCompletions: '/v1/completions',
+          openaiEmbeddings: '/v1/embeddings',
           anthropicMessages: '/v1/messages',
-          apiAliasChat: '/api/openclaw/v1/chat/completions',
-          apiAliasMessages: '/api/openclaw/v1/messages',
         },
+      });
+      return;
+    }
+
+    // Gateway API Token CRUD & Auth Enforcement
+    if (pathname === '/api/freellm/tokens') {
+      if (method === 'GET') {
+        sendJson(res, 200, {
+          authMode: gatewayAuthMode,
+          masterEnvConfigured: Boolean(process.env.FREELLM_API_TOKEN || process.env.OPENCLAW_GATEWAY_SECRET),
+          tokens: gatewayTokens.map(toPublicToken),
+        });
+        return;
+      }
+      if (method === 'POST') {
+        const body = (await readJsonBody(req)) as {
+          label?: string;
+          allowedScope?: TokenScope;
+          rpmLimit?: number;
+          dailyTokenBudget?: number;
+        };
+        const label = (body.label || '').trim().slice(0, 60) || `Gateway Token ${gatewayTokens.length + 1}`;
+        const validScopes: TokenScope[] = ['all', 'balanced', 'fastest', 'smartest', 'reliable'];
+        const allowedScope = body.allowedScope && validScopes.includes(body.allowedScope) ? body.allowedScope : 'all';
+        const rpmLimit =
+          typeof body.rpmLimit === 'number' && Number.isFinite(body.rpmLimit) && body.rpmLimit >= 0
+            ? Math.min(10000, Math.round(body.rpmLimit))
+            : 60;
+        const dailyTokenBudget =
+          typeof body.dailyTokenBudget === 'number' && Number.isFinite(body.dailyTokenBudget) && body.dailyTokenBudget >= 0
+            ? Math.round(body.dailyTokenBudget)
+            : 250000;
+
+        const generated = generateGatewayPlaintextToken();
+        const record: GatewayTokenRecord = {
+          id: `tok-${Date.now().toString(36)}-${randomBytes(3).toString('hex')}`,
+          label,
+          tokenHash: generated.hash,
+          maskedToken: generated.masked,
+          allowedScope,
+          rpmLimit,
+          dailyTokenBudget,
+          enabled: true,
+          createdAt: new Date().toISOString(),
+          lastUsedAt: null,
+          lastRoute: null,
+          requestsCount: 0,
+          promptTokens: 0,
+          completionTokens: 0,
+          totalTokens: 0,
+          recentTimestamps: [],
+        };
+        gatewayTokens.unshift(record);
+        sendJson(res, 201, {
+          ok: true,
+          token: toPublicToken(record),
+          plaintextToken: generated.raw, // Shown once at creation
+        });
+        return;
+      }
+      if (method === 'DELETE') {
+        const id = parsedUrl.searchParams.get('id') || '';
+        const idx = gatewayTokens.findIndex((t) => t.id === id);
+        if (idx === -1) {
+          sendJson(res, 404, { error: 'Token not found' });
+          return;
+        }
+        gatewayTokens.splice(idx, 1);
+        sendJson(res, 200, { ok: true, deletedId: id });
+        return;
+      }
+    }
+
+    if (method === 'POST' && pathname === '/api/freellm/tokens/toggle') {
+      const body = (await readJsonBody(req)) as { id?: string; enabled?: boolean };
+      const target = gatewayTokens.find((t) => t.id === body.id);
+      if (!target) {
+        sendJson(res, 404, { error: 'Token not found' });
+        return;
+      }
+      target.enabled = typeof body.enabled === 'boolean' ? body.enabled : !target.enabled;
+      sendJson(res, 200, { ok: true, token: toPublicToken(target) });
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/freellm/tokens/rotate') {
+      const body = (await readJsonBody(req)) as { id?: string };
+      const target = gatewayTokens.find((t) => t.id === body.id);
+      if (!target) {
+        sendJson(res, 404, { error: 'Token not found' });
+        return;
+      }
+      const generated = generateGatewayPlaintextToken();
+      target.tokenHash = generated.hash;
+      target.maskedToken = generated.masked;
+      sendJson(res, 200, {
+        ok: true,
+        token: toPublicToken(target),
+        plaintextToken: generated.raw, // Shown once on rotation
+      });
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/freellm/tokens/auth-mode') {
+      const body = (await readJsonBody(req)) as { mode?: string };
+      if (body.mode !== 'optional' && body.mode !== 'required') {
+        sendJson(res, 400, { error: 'mode must be "optional" or "required"' });
+        return;
+      }
+      gatewayAuthMode = body.mode;
+      sendJson(res, 200, { ok: true, authMode: gatewayAuthMode });
+      return;
+    }
+
+    // Custom Fallback Chains CRUD
+    if (pathname === '/api/freellm/chains') {
+      if (method === 'GET') {
+        sendJson(res, 200, { chains: customFallbackChains });
+        return;
+      }
+      if (method === 'POST') {
+        const body = (await readJsonBody(req)) as { name?: string; description?: string; models?: string[] };
+        const rawName = (body.name || '').trim().toLowerCase().replace(/[^a-z0-9-_]/g, '-').slice(0, 40);
+        if (!rawName) {
+          sendJson(res, 400, { error: 'Chain name is required (letters, numbers, hyphen, underscore).' });
+          return;
+        }
+        const models = Array.isArray(body.models) ? [...new Set(body.models.map((m) => String(m).trim()).filter(Boolean))] : [];
+        if (models.length === 0) {
+          sendJson(res, 400, { error: 'Provide at least one model ID for the fallback chain.' });
+          return;
+        }
+        const existingIdx = customFallbackChains.findIndex((c) => c.id === rawName);
+        const chain: CustomFallbackChain = {
+          id: rawName,
+          name: rawName,
+          description: (body.description || '').trim().slice(0, 160) || 'Custom ordered fallback chain',
+          models,
+          createdAt: new Date().toISOString(),
+        };
+        if (existingIdx >= 0) {
+          customFallbackChains[existingIdx] = chain;
+        } else {
+          customFallbackChains.unshift(chain);
+        }
+        sendJson(res, 201, { ok: true, chain, chains: customFallbackChains });
+        return;
+      }
+      if (method === 'DELETE') {
+        const id = parsedUrl.searchParams.get('id') || '';
+        const idx = customFallbackChains.findIndex((c) => c.id === id);
+        if (idx === -1) {
+          sendJson(res, 404, { error: 'Chain not found' });
+          return;
+        }
+        customFallbackChains.splice(idx, 1);
+        sendJson(res, 200, { ok: true, deletedId: id, chains: customFallbackChains });
+        return;
+      }
+    }
+
+    // Live Token & Route Analytics
+    if (method === 'GET' && pathname === '/api/freellm/analytics') {
+      const providers = Array.from(providerAnalyticsMap.entries()).map(([providerId, s]) => ({
+        providerId,
+        requests: s.requests,
+        successes: s.successes,
+        errors: s.errors,
+        rateLimits: s.rateLimits,
+        successRate: s.requests > 0 ? Math.round((s.successes / s.requests) * 100) : 100,
+        promptTokens: s.promptTokens,
+        completionTokens: s.completionTokens,
+        totalTokens: s.promptTokens + s.completionTokens,
+        avgLatencyMs: s.successes > 0 ? Math.round(s.latencySumMs / s.successes) : 0,
+      }));
+      providers.sort((a, b) => b.requests - a.requests);
+      const totalRequests = providers.reduce((acc, p) => acc + p.requests, 0);
+      const totalSuccesses = providers.reduce((acc, p) => acc + p.successes, 0);
+      sendJson(res, 200, {
+        summary: {
+          totalRequests,
+          successRate: totalRequests > 0 ? Math.round((totalSuccesses / totalRequests) * 100) : 100,
+          promptTokens: freeLlmTotalPromptTokens,
+          completionTokens: freeLlmTotalCompletionTokens,
+          totalTokens: freeLlmTotalPromptTokens + freeLlmTotalCompletionTokens,
+          failoversTriggered: freeLlmFailoversTriggered,
+          rateLimitsCaught: freeLlmTotalRateLimitsCaught,
+        },
+        providers,
+        recentTraces: gatewayRouteTraces.slice(0, 25),
       });
       return;
     }
@@ -3614,8 +4147,13 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
       return;
     }
 
-    // OpenAI-compatible model catalog including FreeLLM virtual strategy aliases
+    // OpenAI-compatible model catalog including FreeLLM virtual aliases & custom chains
     if (method === 'GET' && pathname === '/api/openclaw/v1/models') {
+      const auth = verifyGatewayRequestAuth(req, activeFreeLlmStrategy);
+      if (!auth.ok) {
+        sendJson(res, auth.status, { error: { message: auth.message, type: 'authentication_error', code: auth.code } });
+        return;
+      }
       const ranked = getRankedRouteCandidates(activeFreeLlmStrategy);
       const nowUnix = Math.floor(Date.now() / 1000);
       const aliasObjects = VIRTUAL_ALIASES.map((a) => ({
@@ -3625,6 +4163,14 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
         owned_by: 'freellm-router',
         description: a.description,
         strategy: a.strategy,
+      }));
+      const chainObjects = customFallbackChains.map((c) => ({
+        id: c.id,
+        object: 'model',
+        created: Math.floor(new Date(c.createdAt).getTime() / 1000),
+        owned_by: 'freellm-chain',
+        description: c.description,
+        models: c.models,
       }));
       const modelObjects = ranked.map((m) => ({
         id: m.modelId,
@@ -3644,26 +4190,45 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
       sendJson(res, 200, {
         object: 'list',
         strategy: activeFreeLlmStrategy,
-        data: [...aliasObjects, ...modelObjects],
+        auth_mode: gatewayAuthMode,
+        data: [...aliasObjects, ...chainObjects, ...modelObjects],
       });
       return;
     }
 
-    // Shared smart-routed execution helper for both OpenAI /v1/chat/completions and Anthropic /v1/messages
+    // Shared smart-routed execution helper for all /v1/* completion wire formats
     const executeSmartGatewayCompletion = async (params: {
       requestedModel?: string;
       messages: Array<{ role: string; content: string }>;
       maxTokens: number;
       temperature: number;
       sourcePath: string;
+      tokenRecord: GatewayTokenRecord | null;
+      tokenLabel: string;
     }) => {
       const { strategy, isVirtualAlias } = resolveStrategyFromAlias(params.requestedModel);
       const ranked = getRankedRouteCandidates(strategy);
       const activeCooldownSkipped = ranked.filter((m) => m.cooldownRemainingSec > 0).length;
 
-      // Build ordered execution queue: explicit model first (unless virtual alias), then healthy ranked models
+      // Check if requestedModel matches a custom fallback chain
+      const matchedChain = customFallbackChains.find(
+        (c) => c.id === (params.requestedModel || '').trim().toLowerCase()
+      );
+
+      // Build ordered execution queue: custom chain -> explicit model -> healthy ranked models
       let queue: RankedRouteCandidate[] = [];
-      if (!isVirtualAlias && params.requestedModel) {
+      if (matchedChain) {
+        for (const chainModelId of matchedChain.models) {
+          const found = ranked.find(
+            (m) =>
+              (m.modelId === chainModelId || `${m.providerId}/${m.modelId}` === chainModelId) &&
+              m.cooldownRemainingSec === 0
+          );
+          if (found && !queue.some((q) => q.providerId === found.providerId && q.modelId === found.modelId)) {
+            queue.push(found);
+          }
+        }
+      } else if (!isVirtualAlias && params.requestedModel) {
         const exact = ranked.find(
           (m) =>
             m.modelId === params.requestedModel ||
@@ -3674,16 +4239,17 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
         }
       }
       for (const candidate of ranked) {
-        if (candidate.cooldownRemainingSec === 0 && !queue.some((q) => q.providerId === candidate.providerId && q.modelId === candidate.modelId)) {
+        if (
+          candidate.cooldownRemainingSec === 0 &&
+          !queue.some((q) => q.providerId === candidate.providerId && q.modelId === candidate.modelId)
+        ) {
           queue.push(candidate);
         }
       }
-      // If everything is in cooldown, still attempt the ranked list so transient issues can recover
       if (queue.length === 0) {
         queue = ranked.slice(0, 6);
       }
 
-      // Limit attempts per provider to avoid burning time on duplicate models of a broken unconfigured provider
       const attemptsByProvider = new Map<string, number>();
       const errors: Array<{ provider: string; model: string; reason: string; status?: number }> = [];
       let attemptIndex = 0;
@@ -3692,7 +4258,7 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
 
       for (const candidate of queue) {
         const countForProv = attemptsByProvider.get(candidate.providerId) || 0;
-        if (countForProv >= 2) continue;
+        if (!matchedChain && countForProv >= 2) continue;
 
         const targets = resolveProviderTargets(candidate.providerId);
         for (const t of targets) {
@@ -3756,6 +4322,20 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
 
             if (upstream.ok) {
               const data = (await upstream.json()) as Record<string, unknown>;
+              const choices = Array.isArray(data.choices)
+                ? (data.choices as Array<{ message?: { content?: string }; finish_reason?: string }>)
+                : [];
+              const assistantText = choices[0]?.message?.content || '';
+              const usageRaw = (data.usage as { prompt_tokens?: number; completion_tokens?: number }) || {};
+              const promptTokens =
+                typeof usageRaw.prompt_tokens === 'number'
+                  ? usageRaw.prompt_tokens
+                  : Math.ceil(JSON.stringify(params.messages).length / 4);
+              const completionTokens =
+                typeof usageRaw.completion_tokens === 'number'
+                  ? usageRaw.completion_tokens
+                  : Math.ceil(assistantText.length / 4);
+
               recordModelOutcome({
                 providerId: candidate.providerId,
                 modelId: modelToUse,
@@ -3765,6 +4345,20 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
               });
               const recovered = attemptIndex > 1;
               if (recovered) freeLlmFailoversTriggered += 1;
+
+              recordGatewayAnalytics({
+                endpoint: params.sourcePath,
+                requestedModel: params.requestedModel || strategy,
+                providerId: candidate.providerId,
+                modelId: modelToUse,
+                tokenRecord: params.tokenRecord,
+                tokenLabel: params.tokenLabel,
+                status: 200,
+                latencyMs,
+                promptTokens,
+                completionTokens,
+                recoveredByFallback: recovered,
+              });
 
               recordTailmateLog({
                 method: 'POST',
@@ -3777,15 +4371,16 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
                 status: 200,
                 recoveredByFallback: recovered,
                 fallbackReason: recovered
-                  ? `Smart router (${strategy}) failed over after ${errors.length} skipped/failed route(s)`
+                  ? `Smart router (${matchedChain ? `chain:${matchedChain.id}` : strategy}) failed over after ${errors.length} skipped/failed route(s)`
                   : activeCooldownSkipped > 0
-                  ? `Smart router (${strategy}) bypassed ${activeCooldownSkipped} cooling-down model(s)`
+                  ? `Bypassed ${activeCooldownSkipped} cooling-down model(s)`
                   : undefined,
                 nodeLabel: t.nodeLabel,
                 endpoint: t.endpoint,
                 requestPayload: {
                   model: params.requestedModel || strategy,
                   strategy,
+                  token: params.tokenLabel,
                   messages: params.messages,
                   max_tokens: params.maxTokens,
                 },
@@ -3796,7 +4391,11 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
               return {
                 ok: true as const,
                 data,
-                strategy,
+                assistantText,
+                finishReason: choices[0]?.finish_reason || 'stop',
+                promptTokens,
+                completionTokens,
+                strategy: matchedChain ? `chain:${matchedChain.id}` : strategy,
                 providerId: candidate.providerId,
                 modelId: modelToUse,
                 nodeLabel: t.nodeLabel,
@@ -3806,6 +4405,7 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
                 cooldownSkipped: activeCooldownSkipped,
                 recovered,
                 attempts: errors.length + 1,
+                routedVia: `${candidate.providerId}/${modelToUse}`,
               };
             }
 
@@ -3819,6 +4419,19 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
               reason: `HTTP ${upstream.status} from ${t.nodeLabel}`,
               retryAfterSec: Number.isFinite(retryAfterSec) ? retryAfterSec : undefined,
               keySlotIndex,
+            });
+            recordGatewayAnalytics({
+              endpoint: params.sourcePath,
+              requestedModel: params.requestedModel || strategy,
+              providerId: candidate.providerId,
+              modelId: modelToUse,
+              tokenRecord: params.tokenRecord,
+              tokenLabel: params.tokenLabel,
+              status: upstream.status,
+              latencyMs,
+              promptTokens: 0,
+              completionTokens: 0,
+              recoveredByFallback: false,
             });
             if ((upstream.status === 404 || upstream.status === 410) && activeRouting.autoHealModel) {
               void syncAllProviderModels({ autoHeal: true });
@@ -3838,6 +4451,19 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
               status: 504,
               latencyMs,
               reason,
+            });
+            recordGatewayAnalytics({
+              endpoint: params.sourcePath,
+              requestedModel: params.requestedModel || strategy,
+              providerId: candidate.providerId,
+              modelId: candidate.modelId,
+              tokenRecord: params.tokenRecord,
+              tokenLabel: params.tokenLabel,
+              status: 504,
+              latencyMs,
+              promptTokens: 0,
+              completionTokens: 0,
+              recoveredByFallback: false,
             });
             errors.push({
               provider: `${candidate.providerId}:${t.nodeLabel}`,
@@ -3863,6 +4489,7 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
         requestPayload: {
           model: params.requestedModel || strategy,
           strategy,
+          token: params.tokenLabel,
           messages: params.messages,
         },
         responsePreview: '502 Bad Gateway: All configured FreeLLM providers failed or are unconfigured.',
@@ -3877,7 +4504,7 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
 
       return {
         ok: false as const,
-        strategy,
+        strategy: matchedChain ? `chain:${matchedChain.id}` : strategy,
         cooldownSkipped: activeCooldownSkipped,
         errors,
       };
@@ -3892,6 +4519,15 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
         max_tokens?: number;
         temperature?: number;
       };
+      const { strategy } = resolveStrategyFromAlias(body.model);
+      const auth = verifyGatewayRequestAuth(req, strategy);
+      if (!auth.ok) {
+        sendJson(res, auth.status, {
+          type: 'error',
+          error: { type: auth.status === 429 ? 'rate_limit_error' : 'authentication_error', message: auth.message },
+        });
+        return;
+      }
 
       const normalizedMessages: Array<{ role: string; content: string }> = [];
       if (body.system) {
@@ -3922,13 +4558,11 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
         maxTokens: body.max_tokens || 1024,
         temperature: body.temperature ?? 0.2,
         sourcePath: '/v1/messages',
+        tokenRecord: auth.tokenRecord,
+        tokenLabel: auth.tokenLabel,
       });
 
       if (result.ok) {
-        const choices = Array.isArray(result.data.choices) ? (result.data.choices as Array<{ message?: { content?: string }; finish_reason?: string }>) : [];
-        const assistantText = choices[0]?.message?.content || '';
-        const usageRaw = (result.data.usage as { prompt_tokens?: number; completion_tokens?: number }) || {};
-
         sendJson(
           res,
           200,
@@ -3936,16 +4570,17 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
             id: `msg_${Date.now().toString(36)}`,
             type: 'message',
             role: 'assistant',
-            content: [{ type: 'text', text: assistantText }],
-            model: `${result.providerId}/${result.modelId}`,
-            stop_reason: choices[0]?.finish_reason === 'length' ? 'max_tokens' : 'end_turn',
+            content: [{ type: 'text', text: result.assistantText }],
+            model: result.routedVia,
+            stop_reason: result.finishReason === 'length' ? 'max_tokens' : 'end_turn',
             stop_sequence: null,
             usage: {
-              input_tokens: usageRaw.prompt_tokens || Math.ceil(JSON.stringify(normalizedMessages).length / 4),
-              output_tokens: usageRaw.completion_tokens || Math.ceil(assistantText.length / 4),
+              input_tokens: result.promptTokens,
+              output_tokens: result.completionTokens,
             },
           },
           {
+            'X-Routed-Via': result.routedVia,
             'X-OpenClaw-Provider': result.providerId,
             'X-OpenClaw-Node': result.nodeLabel,
             'X-OpenClaw-Model': result.modelId,
@@ -3971,6 +4606,241 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
       return;
     }
 
+    // OpenAI Responses API compatible /v1/responses endpoint
+    if (method === 'POST' && pathname === '/api/openclaw/v1/responses') {
+      const body = (await readJsonBody(req)) as {
+        model?: string;
+        input?: string | Array<{ role?: string; content?: string | Array<{ type?: string; text?: string }> }>;
+        instructions?: string;
+        max_output_tokens?: number;
+        temperature?: number;
+      };
+      const { strategy } = resolveStrategyFromAlias(body.model);
+      const auth = verifyGatewayRequestAuth(req, strategy);
+      if (!auth.ok) {
+        sendJson(res, auth.status, { error: { message: auth.message, type: 'authentication_error', code: auth.code } });
+        return;
+      }
+
+      const messages: Array<{ role: string; content: string }> = [];
+      if (body.instructions && body.instructions.trim()) {
+        messages.push({ role: 'system', content: body.instructions.trim() });
+      }
+      if (typeof body.input === 'string') {
+        messages.push({ role: 'user', content: body.input });
+      } else if (Array.isArray(body.input)) {
+        for (const item of body.input) {
+          const text =
+            typeof item.content === 'string'
+              ? item.content
+              : Array.isArray(item.content)
+              ? item.content.map((b) => b.text || '').join('\n')
+              : '';
+          messages.push({ role: item.role || 'user', content: text });
+        }
+      }
+      if (messages.length === 0) messages.push({ role: 'user', content: 'Hello' });
+
+      const result = await executeSmartGatewayCompletion({
+        requestedModel: body.model,
+        messages,
+        maxTokens: body.max_output_tokens || 1024,
+        temperature: body.temperature ?? 0.2,
+        sourcePath: '/v1/responses',
+        tokenRecord: auth.tokenRecord,
+        tokenLabel: auth.tokenLabel,
+      });
+
+      if (result.ok) {
+        sendJson(
+          res,
+          200,
+          {
+            id: `resp_${Date.now().toString(36)}`,
+            object: 'response',
+            created_at: Math.floor(Date.now() / 1000),
+            status: 'completed',
+            model: result.routedVia,
+            output_text: result.assistantText,
+            output: [
+              {
+                id: `msg_${Date.now().toString(36)}`,
+                type: 'message',
+                status: 'completed',
+                role: 'assistant',
+                content: [{ type: 'output_text', text: result.assistantText, annotations: [] }],
+              },
+            ],
+            usage: {
+              input_tokens: result.promptTokens,
+              output_tokens: result.completionTokens,
+              total_tokens: result.promptTokens + result.completionTokens,
+            },
+          },
+          {
+            'X-Routed-Via': result.routedVia,
+            'X-OpenClaw-Provider': result.providerId,
+            'X-OpenClaw-Model': result.modelId,
+            'X-FreeLLM-Strategy': result.strategy,
+            'X-FreeLLM-Route-Score': String(result.compositeScore),
+            'X-FreeLLM-Key-Slot': result.keySlotLabel,
+            'X-FreeLLM-Cooldown-Skipped': String(result.cooldownSkipped),
+            'X-FreeLLM-Latency-Ms': String(result.latencyMs),
+          }
+        );
+        return;
+      }
+
+      sendJson(res, 502, {
+        error: {
+          message: 'All configured FreeLLM providers failed or are unconfigured.',
+          strategy: result.strategy,
+          attempts: result.errors,
+        },
+      });
+      return;
+    }
+
+    // Legacy OpenAI text completions /v1/completions endpoint
+    if (method === 'POST' && pathname === '/api/openclaw/v1/completions') {
+      const body = (await readJsonBody(req)) as {
+        model?: string;
+        prompt?: string | string[];
+        max_tokens?: number;
+        temperature?: number;
+      };
+      const { strategy } = resolveStrategyFromAlias(body.model);
+      const auth = verifyGatewayRequestAuth(req, strategy);
+      if (!auth.ok) {
+        sendJson(res, auth.status, { error: { message: auth.message, type: 'authentication_error', code: auth.code } });
+        return;
+      }
+
+      const promptText = Array.isArray(body.prompt) ? body.prompt.join('\n') : body.prompt || 'Hello';
+      const result = await executeSmartGatewayCompletion({
+        requestedModel: body.model,
+        messages: [{ role: 'user', content: promptText }],
+        maxTokens: body.max_tokens || 512,
+        temperature: body.temperature ?? 0.2,
+        sourcePath: '/v1/completions',
+        tokenRecord: auth.tokenRecord,
+        tokenLabel: auth.tokenLabel,
+      });
+
+      if (result.ok) {
+        sendJson(
+          res,
+          200,
+          {
+            id: `cmpl-${Date.now().toString(36)}`,
+            object: 'text_completion',
+            created: Math.floor(Date.now() / 1000),
+            model: result.routedVia,
+            choices: [
+              {
+                text: result.assistantText,
+                index: 0,
+                logprobs: null,
+                finish_reason: result.finishReason,
+              },
+            ],
+            usage: {
+              prompt_tokens: result.promptTokens,
+              completion_tokens: result.completionTokens,
+              total_tokens: result.promptTokens + result.completionTokens,
+            },
+          },
+          {
+            'X-Routed-Via': result.routedVia,
+            'X-OpenClaw-Provider': result.providerId,
+            'X-OpenClaw-Model': result.modelId,
+            'X-FreeLLM-Strategy': result.strategy,
+            'X-FreeLLM-Route-Score': String(result.compositeScore),
+            'X-FreeLLM-Key-Slot': result.keySlotLabel,
+            'X-FreeLLM-Cooldown-Skipped': String(result.cooldownSkipped),
+            'X-FreeLLM-Latency-Ms': String(result.latencyMs),
+          }
+        );
+        return;
+      }
+
+      sendJson(res, 502, {
+        error: {
+          message: 'All configured FreeLLM providers failed or are unconfigured.',
+          strategy: result.strategy,
+          attempts: result.errors,
+        },
+      });
+      return;
+    }
+
+    // OpenAI-compatible /v1/embeddings endpoint (routes to NVIDIA NIM embeddings when configured)
+    if (method === 'POST' && pathname === '/api/openclaw/v1/embeddings') {
+      const body = (await readJsonBody(req)) as { model?: string; input?: string | string[] };
+      const auth = verifyGatewayRequestAuth(req, activeFreeLlmStrategy);
+      if (!auth.ok) {
+        sendJson(res, auth.status, { error: { message: auth.message, type: 'authentication_error', code: auth.code } });
+        return;
+      }
+
+      const nvidiaKey = selectActiveProviderKey('nvidia');
+      if (!nvidiaKey.configured) {
+        sendJson(res, 503, {
+          error: {
+            message: 'No embeddings provider key configured. Set NVIDIA_API_KEY on the server to enable /v1/embeddings.',
+            type: 'provider_not_configured',
+          },
+        });
+        return;
+      }
+
+      const startedAt = Date.now();
+      const embedModel = body.model && !body.model.startsWith('auto') ? body.model : 'nvidia/nv-embedqa-e5-v5';
+      try {
+        const { res: upstream } = await timedFetch(
+          'https://integrate.api.nvidia.com/v1/embeddings',
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${nvidiaKey.token}`,
+            },
+            body: JSON.stringify({
+              model: embedModel,
+              input: body.input || 'hello',
+              input_type: 'query',
+            }),
+          },
+          20000
+        );
+        const latencyMs = Math.max(1, Date.now() - startedAt);
+        const data = (await upstream.json()) as Record<string, unknown>;
+        recordGatewayAnalytics({
+          endpoint: '/v1/embeddings',
+          requestedModel: body.model || embedModel,
+          providerId: 'nvidia',
+          modelId: embedModel,
+          tokenRecord: auth.tokenRecord,
+          tokenLabel: auth.tokenLabel,
+          status: upstream.status,
+          latencyMs,
+          promptTokens: Math.ceil(JSON.stringify(body.input || '').length / 4),
+          completionTokens: 0,
+          recoveredByFallback: false,
+        });
+        sendJson(res, upstream.status, data, {
+          'X-Routed-Via': `nvidia/${embedModel}`,
+          'X-FreeLLM-Latency-Ms': String(latencyMs),
+        });
+        return;
+      } catch (err) {
+        sendJson(res, 502, {
+          error: { message: err instanceof Error ? err.message : 'Embeddings upstream request failed' },
+        });
+        return;
+      }
+    }
+
     if (method === 'POST' && pathname === '/api/openclaw/v1/chat/completions') {
       const body = (await readJsonBody(req)) as {
         model?: string;
@@ -3978,17 +4848,28 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
         max_tokens?: number;
         temperature?: number;
       };
+      const { strategy } = resolveStrategyFromAlias(body.model);
+      const auth = verifyGatewayRequestAuth(req, strategy);
+      if (!auth.ok) {
+        sendJson(res, auth.status, {
+          error: { message: auth.message, type: auth.status === 429 ? 'rate_limit_error' : 'authentication_error', code: auth.code },
+        });
+        return;
+      }
 
       const result = await executeSmartGatewayCompletion({
         requestedModel: body.model,
         messages: body.messages || [{ role: 'user', content: 'Hello' }],
         maxTokens: body.max_tokens || 600,
         temperature: body.temperature ?? 0.2,
-        sourcePath: '/api/openclaw/v1/chat/completions',
+        sourcePath: '/v1/chat/completions',
+        tokenRecord: auth.tokenRecord,
+        tokenLabel: auth.tokenLabel,
       });
 
       if (result.ok) {
         sendJson(res, 200, result.data, {
+          'X-Routed-Via': result.routedVia,
           'X-OpenClaw-Provider': result.providerId,
           'X-OpenClaw-Node': result.nodeLabel,
           'X-OpenClaw-Model': result.modelId,
