@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -189,14 +189,33 @@ export function FreeLlmHub({ onNavigateTab }: FreeLlmHubProps) {
   } | null>(null);
 
   const origin = typeof window !== 'undefined' ? window.location.origin : 'https://your-app.vercel.app';
+  const STRATEGY_STORAGE_KEY = 'freellm_selected_strategy_v1';
+  const VALID_STRATEGIES: FreeLlmStrategy[] = ['manual', 'balanced', 'fastest', 'smartest', 'reliable'];
+
+  const selectedStrategyRef = useRef<FreeLlmStrategy | null>(
+    (() => {
+      try {
+        const raw = localStorage.getItem(STRATEGY_STORAGE_KEY) as FreeLlmStrategy | null;
+        return raw && VALID_STRATEGIES.includes(raw) ? raw : null;
+      } catch {
+        return null;
+      }
+    })()
+  );
+  const fetchSeqRef = useRef(0);
 
   async function fetchAll(silent = false) {
+    const seq = ++fetchSeqRef.current;
     if (!silent) setLoading(true);
     try {
+      const pinnedStrategy = selectedStrategyRef.current;
+      const stateUrl = pinnedStrategy
+        ? `/api/freellm/state?strategy=${encodeURIComponent(pinnedStrategy)}`
+        : '/api/freellm/state';
       const [stateRes, tokRes, anaRes] = await Promise.all([
-        fetch('/api/freellm/state'),
-        fetch('/api/freellm/tokens'),
-        fetch('/api/freellm/analytics'),
+        fetch(stateUrl, { cache: 'no-store' }),
+        fetch('/api/freellm/tokens', { cache: 'no-store' }),
+        fetch('/api/freellm/analytics', { cache: 'no-store' }),
       ]);
       if (!stateRes.ok) throw new Error(`HTTP ${stateRes.status}`);
       const [stateJson, tokJson, anaJson] = await Promise.all([
@@ -204,14 +223,22 @@ export function FreeLlmHub({ onNavigateTab }: FreeLlmHubProps) {
         tokRes.ok ? (tokRes.json() as Promise<TokensResponse>) : Promise.resolve(tokensData),
         anaRes.ok ? (anaRes.json() as Promise<AnalyticsResponse>) : Promise.resolve(analytics),
       ]);
-      setData(stateJson);
+      // Drop stale overlapping poll responses so user clicks never flip back
+      if (seq !== fetchSeqRef.current) return;
+      setData(
+        pinnedStrategy
+          ? { ...stateJson, strategy: pinnedStrategy }
+          : stateJson
+      );
       setTokensData(tokJson);
       if (anaJson) setAnalytics(anaJson);
       setError(null);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to reach FreeLLM router state.');
+      if (seq === fetchSeqRef.current) {
+        setError(err instanceof Error ? err.message : 'Unable to reach FreeLLM router state.');
+      }
     } finally {
-      if (!silent) setLoading(false);
+      if (!silent && seq === fetchSeqRef.current) setLoading(false);
     }
   }
 
@@ -263,6 +290,15 @@ export function FreeLlmHub({ onNavigateTab }: FreeLlmHubProps) {
   }
 
   async function handleSelectStrategy(strategy: FreeLlmStrategy) {
+    // Cancel any in-flight poll responses and persist choice locally immediately
+    fetchSeqRef.current += 1;
+    selectedStrategyRef.current = strategy;
+    try {
+      localStorage.setItem(STRATEGY_STORAGE_KEY, strategy);
+    } catch {
+      // ignore quota errors
+    }
+    setData((prev) => (prev ? { ...prev, strategy, viewStrategy: strategy } : prev));
     setBusyAction(`strategy:${strategy}`);
     setNotice(null);
     try {
@@ -272,8 +308,18 @@ export function FreeLlmHub({ onNavigateTab }: FreeLlmHubProps) {
         body: JSON.stringify({ strategy }),
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      setNotice(`Routing strategy switched to "${strategy}".`);
-      await fetchAll(true);
+      const json = (await res.json()) as { strategy: FreeLlmStrategy; rankedModels?: RankedRouteCandidate[] };
+      setData((prev) =>
+        prev
+          ? {
+              ...prev,
+              strategy: json.strategy,
+              viewStrategy: json.strategy,
+              rankedModels: Array.isArray(json.rankedModels) && json.rankedModels.length > 0 ? json.rankedModels : prev.rankedModels,
+            }
+          : prev
+      );
+      setNotice(`Routing strategy locked to "${strategy}".`);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to switch strategy.');
     } finally {

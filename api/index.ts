@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
 export interface TunnelNode {
@@ -407,6 +407,8 @@ function resolveWritableStorePath(): string {
   return FREELM_STORE_CANDIDATES[1];
 }
 
+let lastStoreMtimeMs = 0;
+
 function saveFreeLlmStore() {
   try {
     const file = resolveWritableStorePath();
@@ -425,15 +427,22 @@ function saveFreeLlmStore() {
       ),
       'utf8'
     );
+    try {
+      lastStoreMtimeMs = statSync(file).mtimeMs;
+    } catch {
+      // ignore stat errors
+    }
   } catch {
     // Non-fatal in locked-down runtimes; HMAC tokens still validate statelessly
   }
 }
 
-function loadFreeLlmStore() {
+function loadFreeLlmStore(onlyIfChanged = false) {
   for (const candidate of FREELM_STORE_CANDIDATES) {
     try {
       if (!existsSync(candidate)) continue;
+      const mtimeMs = statSync(candidate).mtimeMs;
+      if (onlyIfChanged && mtimeMs <= lastStoreMtimeMs) return;
       const parsed = JSON.parse(readFileSync(candidate, 'utf8')) as {
         authMode?: 'optional' | 'required';
         strategy?: FreeLlmStrategy;
@@ -466,6 +475,7 @@ function loadFreeLlmStore() {
       if (Array.isArray(parsed.chains) && parsed.chains.length > 0) {
         customFallbackChains.splice(0, customFallbackChains.length, ...parsed.chains);
       }
+      lastStoreMtimeMs = mtimeMs;
       return;
     } catch {
       continue;
@@ -473,7 +483,7 @@ function loadFreeLlmStore() {
   }
 }
 
-loadFreeLlmStore();
+loadFreeLlmStore(false);
 
 function hashGatewayToken(rawToken: string): string {
   return createHash('sha256').update(rawToken).digest('hex');
@@ -2658,6 +2668,7 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
     // FreeLLM Smart Router Management APIs
     // -----------------------------------------------------------------------
     if (method === 'GET' && pathname === '/api/freellm/state') {
+      loadFreeLlmStore(true);
       const requestedStrategy = parsedUrl.searchParams.get('strategy') as FreeLlmStrategy | null;
       const validStrategies: FreeLlmStrategy[] = ['manual', 'balanced', 'fastest', 'smartest', 'reliable'];
       const viewStrategy =
@@ -2672,9 +2683,13 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
           ? Math.round(healthyModels.reduce((acc, m) => acc + m.avgLatencyMs, 0) / healthyModels.length)
           : 0;
 
-      sendJson(res, 200, {
-        strategy: activeFreeLlmStrategy,
-        viewStrategy,
+      sendJson(
+        res,
+        200,
+        {
+          strategy: viewStrategy,
+          serverStrategy: activeFreeLlmStrategy,
+          viewStrategy,
         authMode: gatewayAuthMode,
         virtualAliases: VIRTUAL_ALIASES,
         customChains: customFallbackChains,
@@ -2702,7 +2717,9 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
           openaiEmbeddings: '/v1/embeddings',
           anthropicMessages: '/v1/messages',
         },
-      });
+        },
+        { 'Cache-Control': 'no-store, no-cache, must-revalidate' }
+      );
       return;
     }
 
@@ -2915,11 +2932,16 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
       }
       activeFreeLlmStrategy = body.strategy as FreeLlmStrategy;
       saveFreeLlmStore();
-      sendJson(res, 200, {
-        ok: true,
-        strategy: activeFreeLlmStrategy,
-        rankedModels: getRankedRouteCandidates(activeFreeLlmStrategy).slice(0, 8),
-      });
+      sendJson(
+        res,
+        200,
+        {
+          ok: true,
+          strategy: activeFreeLlmStrategy,
+          rankedModels: getRankedRouteCandidates(activeFreeLlmStrategy),
+        },
+        { 'Cache-Control': 'no-store, no-cache, must-revalidate' }
+      );
       return;
     }
 
