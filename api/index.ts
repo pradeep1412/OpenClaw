@@ -4663,22 +4663,43 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
       return result;
     };
 
+    type GatewayChatMessage = {
+      role: string;
+      content: string | null;
+      tool_call_id?: string;
+      name?: string;
+      tool_calls?: Array<{
+        id: string;
+        type: 'function';
+        function: { name: string; arguments: string };
+      }>;
+    };
+
     const normalizeMessagesForProvider = (
-      messages: Array<{ role: string; content: string }>,
+      messages: GatewayChatMessage[],
       providerId: string
-    ): { messages: Array<{ role: string; content: string }>; trimmed: boolean } => {
+    ): { messages: GatewayChatMessage[]; trimmed: boolean } => {
       const systemParts: string[] = [];
-      const turns: Array<{ role: string; content: string }> = [];
+      const turns: GatewayChatMessage[] = [];
 
       for (const msg of messages) {
-        const content = typeof msg.content === 'string' ? msg.content : String(msg.content ?? '');
-        if (!content.trim()) continue;
+        const hasToolCalls = Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0;
+        const contentStr = typeof msg.content === 'string' ? msg.content : msg.content == null ? '' : String(msg.content);
+        if (!contentStr.trim() && !hasToolCalls && msg.role !== 'tool') continue;
         if (msg.role === 'system') {
-          systemParts.push(content);
-        } else if (msg.role === 'assistant' || msg.role === 'user') {
-          turns.push({ role: msg.role, content });
+          systemParts.push(contentStr);
+        } else if (msg.role === 'tool' && msg.tool_call_id) {
+          turns.push({ role: 'tool', tool_call_id: msg.tool_call_id, content: contentStr });
+        } else if (msg.role === 'assistant') {
+          turns.push({
+            role: 'assistant',
+            content: hasToolCalls && !contentStr.trim() ? null : contentStr,
+            ...(hasToolCalls ? { tool_calls: msg.tool_calls } : {}),
+          });
+        } else if (msg.role === 'user') {
+          turns.push({ role: 'user', content: contentStr });
         } else {
-          turns.push({ role: 'user', content });
+          turns.push({ role: 'user', content: contentStr });
         }
       }
 
@@ -4692,21 +4713,28 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
         trimmed = true;
       }
 
-      const normalized: Array<{ role: string; content: string }> = [];
+      const normalized: GatewayChatMessage[] = [];
       if (mergedSystem) normalized.push({ role: 'system', content: mergedSystem });
 
       // Keep the latest conversation turns cleanly
       const maxTurnsChars = providerId === 'github' ? 12000 : 60000;
       let turnChars = 0;
-      const keptTurns: Array<{ role: string; content: string }> = [];
+      const keptTurns: GatewayChatMessage[] = [];
       for (let i = turns.length - 1; i >= 0; i--) {
-        const len = turns[i].content.length;
+        const len =
+          (turns[i].content ? turns[i].content!.length : 0) +
+          (turns[i].tool_calls ? JSON.stringify(turns[i].tool_calls).length : 0);
         if (keptTurns.length > 0 && turnChars + len > maxTurnsChars) {
           trimmed = true;
           break;
         }
         keptTurns.unshift(turns[i]);
         turnChars += len;
+      }
+
+      // Avoid starting turn history with an orphaned tool message (OpenAI API requires preceding assistant tool_calls)
+      while (keptTurns.length > 0 && keptTurns[0].role === 'tool') {
+        keptTurns.shift();
       }
 
       if (keptTurns.length === 0) {
@@ -7156,7 +7184,9 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
     // Shared failover execution helper for all /v1/* completion wire formats
     const executeSmartGatewayCompletion = async (params: {
       requestedModel?: string;
-      messages: Array<{ role: string; content: string }>;
+      messages: GatewayChatMessage[];
+      tools?: Array<{ type: 'function'; function: { name: string; description?: string; parameters?: Record<string, unknown> } }>;
+      toolChoice?: unknown;
       maxTokens: number;
       temperature: number;
       sourcePath: string;
@@ -7280,18 +7310,26 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
             const prepared = normalizeMessagesForProvider(params.messages, candidate.providerId);
             const cappedMaxTokens = capMaxTokensForProvider(params.maxTokens, candidate.providerId);
 
+            const requestBody: Record<string, unknown> = {
+              model: modelToUse,
+              messages: prepared.messages,
+              max_tokens: cappedMaxTokens,
+              temperature: params.temperature,
+              stream: false,
+            };
+            if (Array.isArray(params.tools) && params.tools.length > 0) {
+              requestBody.tools = params.tools;
+              if (params.toolChoice !== undefined) {
+                requestBody.tool_choice = params.toolChoice;
+              }
+            }
+
             const { res: upstream } = await timedFetch(
               t.endpoint,
               {
                 method: 'POST',
                 headers,
-                body: JSON.stringify({
-                  model: modelToUse,
-                  messages: prepared.messages,
-                  max_tokens: cappedMaxTokens,
-                  temperature: params.temperature,
-                  stream: false,
-                }),
+                body: JSON.stringify(requestBody),
               },
               candidate.providerId === 'colab' || candidate.providerId === 'kaggle'
                 ? activeRouting.fluidCompute
@@ -7308,9 +7346,22 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
             if (upstream.ok) {
               const data = (await upstream.json()) as Record<string, unknown>;
               const choices = Array.isArray(data.choices)
-                ? (data.choices as Array<{ message?: { content?: string }; finish_reason?: string }>)
+                ? (data.choices as Array<{
+                    message?: {
+                      content?: string | null;
+                      tool_calls?: Array<{
+                        id?: string;
+                        type?: string;
+                        function?: { name?: string; arguments?: string };
+                      }>;
+                    };
+                    finish_reason?: string;
+                  }>)
                 : [];
               const assistantText = choices[0]?.message?.content || '';
+              const toolCalls = Array.isArray(choices[0]?.message?.tool_calls)
+                ? choices[0]!.message!.tool_calls!
+                : [];
               const usageRaw = (data.usage as { prompt_tokens?: number; completion_tokens?: number }) || {};
               const promptTokens =
                 typeof usageRaw.prompt_tokens === 'number'
@@ -7319,7 +7370,7 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
               const completionTokens =
                 typeof usageRaw.completion_tokens === 'number'
                   ? usageRaw.completion_tokens
-                  : Math.ceil(assistantText.length / 4);
+                  : Math.ceil((assistantText.length + JSON.stringify(toolCalls).length) / 4);
 
               recordModelOutcome({
                 providerId: candidate.providerId,
@@ -7370,10 +7421,13 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
                   max_tokens: cappedMaxTokens,
                   original_max_tokens: params.maxTokens,
                   prompt_trimmed: prepared.trimmed,
-                  messages: prepared.messages.map((m) => ({
-                    role: m.role,
-                    content: m.content.length > 4000 ? `${m.content.slice(0, 4000)}... [truncated in log]` : m.content,
-                  })),
+                  messages: prepared.messages.map((m) => {
+                    const txt = m.content || '';
+                    return {
+                      role: m.role,
+                      content: txt.length > 4000 ? `${txt.slice(0, 4000)}... [truncated in log]` : txt,
+                    };
+                  }),
                 },
                 responsePreview: JSON.stringify(data).slice(0, 300),
                 responsePayload: data,
@@ -7383,6 +7437,7 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
                 ok: true as const,
                 data,
                 assistantText,
+                toolCalls,
                 finishReason: choices[0]?.finish_reason || 'stop',
                 promptTokens,
                 completionTokens,
@@ -7479,10 +7534,13 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
           model: params.requestedModel || activeRouting.primaryModel,
           route: routeLabel,
           token: params.tokenLabel,
-          messages: params.messages.map((m) => ({
-            role: m.role,
-            content: m.content.length > 2000 ? `${m.content.slice(0, 2000)}... [truncated in log]` : m.content,
-          })),
+          messages: params.messages.map((m) => {
+            const txt = m.content || '';
+            return {
+              role: m.role,
+              content: txt.length > 2000 ? `${txt.slice(0, 2000)}... [truncated in log]` : txt,
+            };
+          }),
         },
         responsePreview: '502 Bad Gateway: All configured FreeLLM providers failed or are unconfigured.',
         responsePayload: {
@@ -7504,10 +7562,26 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
 
     // Anthropic-compatible /v1/messages endpoint (works with Claude Code, Claude Desktop & Anthropic SDKs)
     if (method === 'POST' && pathname === '/api/openclaw/v1/messages') {
+      type AnthropicContentBlock = {
+        type?: string;
+        text?: string;
+        id?: string;
+        name?: string;
+        input?: Record<string, unknown>;
+        tool_use_id?: string;
+        content?: string | Array<{ type?: string; text?: string }>;
+        is_error?: boolean;
+      };
       const body = (await readJsonBody(req)) as {
         model?: string;
         system?: string | Array<{ type?: string; text?: string }>;
-        messages?: Array<{ role: string; content: string | Array<{ type?: string; text?: string }> }>;
+        messages?: Array<{ role: string; content: string | AnthropicContentBlock[] }>;
+        tools?: Array<{
+          name?: string;
+          description?: string;
+          input_schema?: Record<string, unknown>;
+        }>;
+        tool_choice?: { type?: string; name?: string };
         max_tokens?: number;
         temperature?: number;
         stream?: boolean;
@@ -7534,7 +7608,7 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
         return;
       }
 
-      const normalizedMessages: Array<{ role: string; content: string }> = [];
+      const normalizedMessages: GatewayChatMessage[] = [];
       if (body.system) {
         const sysText =
           typeof body.system === 'string'
@@ -7544,23 +7618,97 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
       }
       if (Array.isArray(body.messages)) {
         for (const msg of body.messages) {
-          const text =
-            typeof msg.content === 'string'
-              ? msg.content
-              : Array.isArray(msg.content)
-              ? msg.content.map((b) => b.text || '').join('\n')
-              : '';
-          normalizedMessages.push({ role: msg.role || 'user', content: text });
+          if (typeof msg.content === 'string') {
+            normalizedMessages.push({ role: msg.role || 'user', content: msg.content });
+            continue;
+          }
+          if (!Array.isArray(msg.content)) continue;
+
+          if (msg.role === 'assistant') {
+            const texts: string[] = [];
+            const toolCalls: NonNullable<GatewayChatMessage['tool_calls']> = [];
+            for (const b of msg.content) {
+              if (b.type === 'text' && b.text) texts.push(b.text);
+              else if (b.type === 'tool_use' && b.name) {
+                toolCalls.push({
+                  id: b.id || `toolu_${Date.now().toString(36)}_${toolCalls.length}`,
+                  type: 'function',
+                  function: {
+                    name: b.name,
+                    arguments: JSON.stringify(b.input || {}),
+                  },
+                });
+              }
+            }
+            if (texts.length > 0 || toolCalls.length > 0) {
+              normalizedMessages.push({
+                role: 'assistant',
+                content: texts.join('\n') || null,
+                ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
+              });
+            }
+            continue;
+          }
+
+          // user message: may contain tool_result blocks + text blocks
+          const userTexts: string[] = [];
+          for (const b of msg.content) {
+            if (b.type === 'tool_result' && b.tool_use_id) {
+              const rawResult =
+                typeof b.content === 'string'
+                  ? b.content
+                  : Array.isArray(b.content)
+                  ? b.content.map((c) => c.text || '').join('\n')
+                  : '';
+              normalizedMessages.push({
+                role: 'tool',
+                tool_call_id: b.tool_use_id,
+                content: b.is_error ? `[ERROR] ${rawResult}` : rawResult || 'OK',
+              });
+            } else if (b.type === 'text' && b.text) {
+              userTexts.push(b.text);
+            }
+          }
+          if (userTexts.length > 0) {
+            normalizedMessages.push({ role: 'user', content: userTexts.join('\n') });
+          }
         }
       }
       if (normalizedMessages.length === 0) {
         normalizedMessages.push({ role: 'user', content: 'Hello' });
       }
 
+      // Translate Anthropic tools -> OpenAI function tools so Claude Code tools actually run!
+      const openAiTools = Array.isArray(body.tools)
+        ? body.tools
+            .filter((t): t is { name: string; description?: string; input_schema?: Record<string, unknown> } =>
+              Boolean(t && typeof t.name === 'string' && t.name.trim())
+            )
+            .map((t) => ({
+              type: 'function' as const,
+              function: {
+                name: t.name.trim(),
+                description: t.description || '',
+                parameters: t.input_schema || { type: 'object', properties: {} },
+              },
+            }))
+        : [];
+
+      let openAiToolChoice: unknown = undefined;
+      if (openAiTools.length > 0 && body.tool_choice?.type) {
+        if (body.tool_choice.type === 'auto') openAiToolChoice = 'auto';
+        else if (body.tool_choice.type === 'any') openAiToolChoice = 'required';
+        else if (body.tool_choice.type === 'tool' && body.tool_choice.name) {
+          openAiToolChoice = { type: 'function', function: { name: body.tool_choice.name } };
+        }
+      }
+
       const result = await executeSmartGatewayCompletion({
         requestedModel: body.model,
         messages: normalizedMessages,
-        maxTokens: body.max_tokens || 1024,
+        tools: openAiTools,
+        toolChoice: openAiToolChoice,
+        maxTokens: body.max_tokens || 4096,
         temperature: body.temperature ?? 0.2,
         sourcePath: '/v1/messages',
         tokenLabel: auth.tokenLabel,
@@ -7568,7 +7716,149 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
 
       if (result.ok) {
         const messageId = `msg_${Date.now().toString(36)}`;
-        const stopReason = result.finishReason === 'length' ? 'max_tokens' : 'end_turn';
+        const safeParseJson = (raw: string): Record<string, unknown> => {
+          try {
+            const p = JSON.parse(raw);
+            return p && typeof p === 'object' ? (p as Record<string, unknown>) : {};
+          } catch {
+            return {};
+          }
+        };
+
+        // Build real Anthropic content blocks: native OpenAI tool_calls first,
+        // plus fallback parser for open-weights models that emit <tool-calls> / <tool_call> text tags
+        let textContent = result.assistantText || '';
+        const toolUseBlocks: Array<{
+          type: 'tool_use';
+          id: string;
+          name: string;
+          input: Record<string, unknown>;
+        }> = [];
+
+        if (Array.isArray(result.toolCalls) && result.toolCalls.length > 0) {
+          result.toolCalls.forEach((tc, idx) => {
+            if (!tc.function?.name) return;
+            toolUseBlocks.push({
+              type: 'tool_use',
+              id: tc.id || `toolu_${Date.now().toString(36)}_${idx}`,
+              name: tc.function.name,
+              input: safeParseJson(tc.function.arguments || '{}'),
+            });
+          });
+        } else if (textContent.includes('<tool-calls>') || textContent.includes('<tool_call>')) {
+          // Handle e.g. <tool-calls>\n[mcp__terminal__run_in_terminal {"command": "ls"}]\n</tool-calls>
+          textContent = textContent.replace(/<tool[-_]calls?>([\s\S]*?)<\/tool[-_]calls?>/gi, (full, inner: string) => {
+            let parsedAny = false;
+            // Match "[tool_name { ... }]" with balanced brace depth so nested JSON arguments parse cleanly
+            let cursor = 0;
+            while (cursor < inner.length) {
+              const openBracket = inner.indexOf('[', cursor);
+              if (openBracket === -1) break;
+              const nameMatch = inner.slice(openBracket + 1).match(/^([a-zA-Z0-9_.:-]+)\s+\{/);
+              if (!nameMatch) {
+                cursor = openBracket + 1;
+                continue;
+              }
+              const toolName = nameMatch[1].trim();
+              const jsonStart = openBracket + 1 + nameMatch[0].length - 1;
+              let depth = 0;
+              let inStr = false;
+              let escaped = false;
+              let jsonEnd = -1;
+              for (let i = jsonStart; i < inner.length; i++) {
+                const ch = inner[i];
+                if (escaped) {
+                  escaped = false;
+                  continue;
+                }
+                if (ch === '\\' && inStr) {
+                  escaped = true;
+                  continue;
+                }
+                if (ch === '"') {
+                  inStr = !inStr;
+                  continue;
+                }
+                if (inStr) continue;
+                if (ch === '{') depth += 1;
+                else if (ch === '}') {
+                  depth -= 1;
+                  if (depth === 0) {
+                    jsonEnd = i;
+                    break;
+                  }
+                }
+              }
+              if (jsonEnd !== -1) {
+                const rawJson = inner.slice(jsonStart, jsonEnd + 1);
+                toolUseBlocks.push({
+                  type: 'tool_use',
+                  id: `toolu_${Date.now().toString(36)}_${toolUseBlocks.length}`,
+                  name: toolName,
+                  input: safeParseJson(rawJson),
+                });
+                parsedAny = true;
+                cursor = jsonEnd + 1;
+              } else {
+                cursor = openBracket + 1;
+              }
+            }
+            if (!parsedAny) {
+              const objMatch = inner.match(/\{[\s\S]*\}/);
+              if (objMatch) {
+                try {
+                  const obj = JSON.parse(objMatch[0]) as {
+                    name?: string;
+                    arguments?: Record<string, unknown> | string;
+                    input?: Record<string, unknown>;
+                  };
+                  if (obj.name) {
+                    const args =
+                      obj.input && typeof obj.input === 'object'
+                        ? obj.input
+                        : typeof obj.arguments === 'string'
+                        ? safeParseJson(obj.arguments)
+                        : obj.arguments && typeof obj.arguments === 'object'
+                        ? obj.arguments
+                        : {};
+                    toolUseBlocks.push({
+                      type: 'tool_use',
+                      id: `toolu_${Date.now().toString(36)}_${toolUseBlocks.length}`,
+                      name: obj.name,
+                      input: args,
+                    });
+                    parsedAny = true;
+                  }
+                } catch {
+                  // leave untouched if malformed
+                }
+              }
+            }
+            return parsedAny ? '' : full;
+          }).trim();
+        }
+
+        const contentBlocks: Array<
+          | { type: 'text'; text: string }
+          | { type: 'tool_use'; id: string; name: string; input: Record<string, unknown> }
+        > = [];
+        if (textContent.trim()) {
+          contentBlocks.push({ type: 'text', text: textContent });
+        }
+        for (const tu of toolUseBlocks) {
+          contentBlocks.push(tu);
+        }
+        if (contentBlocks.length === 0) {
+          contentBlocks.push({ type: 'text', text: '' });
+        }
+
+        const stopReason =
+          toolUseBlocks.length > 0
+            ? 'tool_use'
+            : result.finishReason === 'length'
+            ? 'max_tokens'
+            : 'end_turn';
+
         const responseHeaders = {
           'X-Routed-Via': result.routedVia,
           'X-OpenClaw-Provider': result.providerId,
@@ -7580,7 +7870,7 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
           'X-FreeLLM-Latency-Ms': String(result.latencyMs),
         };
 
-        // Support Anthropic SSE streaming for Claude Desktop & Claude Code clients
+        // Support Anthropic SSE streaming (including tool_use input_json_delta) for Claude Code
         if (body.stream === true) {
           res.writeHead(200, {
             'Content-Type': 'text/event-stream; charset=utf-8',
@@ -7605,17 +7895,33 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
               usage: { input_tokens: result.promptTokens, output_tokens: 0 },
             },
           });
-          sendEvent('content_block_start', {
-            type: 'content_block_start',
-            index: 0,
-            content_block: { type: 'text', text: '' },
+          contentBlocks.forEach((block, index) => {
+            if (block.type === 'text') {
+              sendEvent('content_block_start', {
+                type: 'content_block_start',
+                index,
+                content_block: { type: 'text', text: '' },
+              });
+              sendEvent('content_block_delta', {
+                type: 'content_block_delta',
+                index,
+                delta: { type: 'text_delta', text: block.text },
+              });
+              sendEvent('content_block_stop', { type: 'content_block_stop', index });
+            } else {
+              sendEvent('content_block_start', {
+                type: 'content_block_start',
+                index,
+                content_block: { type: 'tool_use', id: block.id, name: block.name, input: {} },
+              });
+              sendEvent('content_block_delta', {
+                type: 'content_block_delta',
+                index,
+                delta: { type: 'input_json_delta', partial_json: JSON.stringify(block.input) },
+              });
+              sendEvent('content_block_stop', { type: 'content_block_stop', index });
+            }
           });
-          sendEvent('content_block_delta', {
-            type: 'content_block_delta',
-            index: 0,
-            delta: { type: 'text_delta', text: result.assistantText },
-          });
-          sendEvent('content_block_stop', { type: 'content_block_stop', index: 0 });
           sendEvent('message_delta', {
             type: 'message_delta',
             delta: { stop_reason: stopReason, stop_sequence: null },
@@ -7633,7 +7939,7 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
             id: messageId,
             type: 'message',
             role: 'assistant',
-            content: [{ type: 'text', text: result.assistantText }],
+            content: contentBlocks,
             model: body.model || result.routedVia,
             stop_reason: stopReason,
             stop_sequence: null,
