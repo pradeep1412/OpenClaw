@@ -794,7 +794,7 @@ export function MissionController({ onNavigateTab }: MissionControllerProps) {
                 No agent interactions recorded yet
               </p>
               <p className="text-xs text-slate-500 max-w-md mx-auto">
-                Start talking to your bot in Discord using <code className="font-mono text-slate-700">/spawn</code>, <code className="font-mono text-slate-700">/ask</code>, or plain channel messages. Every exchange between Discord and your sub-agents appears here automatically.
+                Just message your Discord channel naturally — no slash commands needed. The OpenClaw orchestrator decides whether to reply directly, spawn background sub-agents, hand off agent-to-agent, or create cron jobs, and streams everything here automatically.
               </p>
             </div>
           ) : (
@@ -1003,7 +1003,7 @@ export function MissionController({ onNavigateTab }: MissionControllerProps) {
             <div className="p-10 text-center space-y-2">
               <p className="text-sm font-medium text-slate-800">No sub-agents yet</p>
               <p className="text-xs text-slate-500">
-                Create agents directly from Discord with <code className="font-mono text-slate-700">/spawn</code> or <code className="font-mono text-slate-700">create sub &lt;task&gt;</code>.
+                Just describe what you need in Discord — OpenClaw automatically decides when to spawn sub-agents, delegate to peers, or schedule cron jobs.
               </p>
             </div>
           ) : (

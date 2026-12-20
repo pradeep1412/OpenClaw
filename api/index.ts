@@ -1704,81 +1704,101 @@ async function handleInboundDiscordMessage(msg: RawDiscordMessage): Promise<{
     }
   }
 
-  // 2. Find target sub-agent in Mission Control
-  let targetAgent: MissionAgent | undefined;
-  let messageForAgent = cleanedContent;
-
-  // 2a. Explicit "!reply <id-or-name> <text>"
-  const explicitReply = cleanedContent.match(/^(?:!reply|reply\s+to|@reply)\s+([^\s:]+)\s*:?\s+([\s\S]+)/i);
-  if (explicitReply) {
-    const query = explicitReply[1].trim().toLowerCase();
-    targetAgent =
-      missionAgents.find((a) => a.id.toLowerCase() === query) ||
-      missionAgents.find((a) => a.name.toLowerCase() === query) ||
-      missionAgents.find((a) => a.name.toLowerCase().includes(query));
-    messageForAgent = explicitReply[2].trim();
-  }
-
-  // 2b. Native Discord "Reply" to one of this sub-agent's messages
-  if (!targetAgent && msg.message_reference?.message_id) {
-    const refId = msg.message_reference.message_id;
-    targetAgent = missionAgents.find((a) => a.discordMessageIds?.includes(refId));
-  }
-
-  // 2c. Mentioning agent by name at start: "AgentName: hello"
-  if (!targetAgent) {
-    for (const a of missionAgents) {
-      const escaped = a.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const m = cleanedContent.match(new RegExp(`^@?${escaped}\\s*[:,]?\\s+([\\s\\S]+)`, 'i'));
-      if (m) {
-        targetAgent = a;
-        messageForAgent = m[1].trim();
-        break;
-      }
-    }
-  }
-
-  // 2d. Plain text in a linked Discord channel: pick waiting_input -> running -> paused -> most recent in that channel
-  if (!targetAgent) {
-    const channelAgents = missionAgents.filter(
-      (a) =>
-        a.discordChannelId === msg.channel_id ||
-        (!a.discordChannelId && discordBridge.defaultChannelId === msg.channel_id)
-    );
-    targetAgent =
-      channelAgents.find((a) => a.status === 'waiting_input') ||
-      channelAgents.find((a) => a.status === 'running') ||
-      channelAgents.find((a) => a.status === 'paused') ||
-      missionAgents.find((a) => a.status === 'waiting_input') ||
-      missionAgents.find((a) => a.status === 'running') ||
-      channelAgents[0] ||
-      missionAgents[0];
-  }
-
-  if (targetAgent && messageForAgent) {
-    feedEntry.routedAgentId = targetAgent.id;
-    feedEntry.routedAgentName = targetAgent.name;
-    discordBridge.recentChannelFeed.push(feedEntry);
-    saveMissionsStore();
-
-    await replyToMissionAgent({
-      id: targetAgent.id,
-      message: messageForAgent,
-      source: 'discord',
-      senderName,
-      triggerNextStep: true,
-    });
-    return { handled: true, routedAgentId: targetAgent.id, routedAgentName: targetAgent.name };
-  }
-
-  // No sub-agent yet — answer directly using the active OpenClaw gateway model so Discord never stays silent!
+  // 2. OpenClaw Autonomous Orchestrator — no slash command required!
+  //    Decides on its own whether to reply directly, route to an existing agent,
+  //    spawn a new sub-agent, hand off agent-to-agent, create a cron, or report status.
   discordBridge.recentChannelFeed.push(feedEntry);
   saveMissionsStore();
 
-  const tempAgent: MissionAgent = {
-    id: 'gateway-direct',
-    name: 'OpenClaw Gateway',
-    role: 'Direct Discord Assistant',
+  const lower = cleanedContent.toLowerCase();
+
+  // 2a. Explicit "!reply <id-or-name> <text>" still supported
+  const explicitReply = cleanedContent.match(/^(?:!reply|reply\s+to|@reply)\s+([^\s:]+)\s*:?\s+([\s\S]+)/i);
+  if (explicitReply) {
+    const query = explicitReply[1].trim().toLowerCase();
+    const target =
+      missionAgents.find((a) => a.id.toLowerCase() === query) ||
+      missionAgents.find((a) => a.name.toLowerCase() === query) ||
+      missionAgents.find((a) => a.name.toLowerCase().includes(query));
+    if (target) {
+      feedEntry.routedAgentId = target.id;
+      feedEntry.routedAgentName = target.name;
+      saveMissionsStore();
+      await replyToMissionAgent({
+        id: target.id,
+        message: explicitReply[2].trim(),
+        source: 'discord',
+        senderName,
+        triggerNextStep: true,
+      });
+      return { handled: true, routedAgentId: target.id, routedAgentName: target.name };
+    }
+  }
+
+  // 2b. Native Discord "Reply" to one of a sub-agent's messages routes straight to that agent
+  if (msg.message_reference?.message_id) {
+    const refId = msg.message_reference.message_id;
+    const refAgent = missionAgents.find((a) => a.discordMessageIds?.includes(refId));
+    if (refAgent) {
+      feedEntry.routedAgentId = refAgent.id;
+      feedEntry.routedAgentName = refAgent.name;
+      saveMissionsStore();
+      await replyToMissionAgent({
+        id: refAgent.id,
+        message: cleanedContent,
+        source: 'discord',
+        senderName,
+        triggerNextStep: true,
+      });
+      return { handled: true, routedAgentId: refAgent.id, routedAgentName: refAgent.name };
+    }
+  }
+
+  // 2c. Autonomous LLM Orchestrator turn (mirrors OpenClaw main session decision loop)
+  type OrchestratorDecision = {
+    decision: 'spawn_subagent' | 'spawn_and_handoff' | 'reply_agent' | 'create_cron' | 'status_report' | 'direct_reply';
+    reason?: string;
+    replyText?: string;
+    targetAgentId?: string;
+    subAgent?: {
+      name?: string;
+      role?: string;
+      objective?: string;
+      intervalSec?: number;
+      maxSteps?: number;
+      inputMode?: MissionInputMode;
+    };
+    handoffAgent?: {
+      name?: string;
+      role?: string;
+      objective?: string;
+    };
+    cron?: {
+      name?: string;
+      scheduleValue?: string;
+      prompt?: string;
+    };
+  };
+
+  const agentDirectory =
+    missionAgents.length > 0
+      ? missionAgents
+          .slice(0, 10)
+          .map((a) => `- ${a.id} | "${a.name}" (${a.role}) | status=${a.status} | obj="${a.objective.slice(0, 90)}"`)
+          .join('\n')
+      : '(none yet)';
+  const cronDirectory =
+    scheduledTasks.length > 0
+      ? scheduledTasks
+          .slice(0, 8)
+          .map((t) => `- ${t.id} | "${t.name}" | every ${t.scheduleValue} | by=${t.createdBy || 'System'}`)
+          .join('\n')
+      : '(none)';
+
+  const orchTempAgent: MissionAgent = {
+    id: 'openclaw-orchestrator',
+    name: 'OpenClaw Orchestrator',
+    role: 'Autonomous Decision Router',
     objective: cleanedContent,
     providerId: activeRouting.primaryProvider as MissionAgent['providerId'],
     modelId: activeRouting.primaryModel,
@@ -1801,15 +1821,203 @@ async function handleInboundDiscordMessage(msg: RawDiscordMessage): Promise<{
     updatedAt: new Date().toISOString(),
   };
 
-  const directLlm = await runMissionCompletionWithFailover(
-    tempAgent,
-    'You are OpenClaw Assistant connected directly to a Discord channel. Reply concisely and helpfully in plain text. Mention that the user can type `!spawn <task>` anytime to launch a persistent background sub-agent.',
-    `${senderName} says in Discord: ${cleanedContent}`
-  );
-  const directReply = directLlm.ok
-    ? directLlm.text.slice(0, 1850)
-    : `Received your message in Mission Control (${senderName}: "${cleanedContent.slice(0, 100)}"), but no upstream model API key is configured on the server yet. Spawn a sub-agent or set NVIDIA_API_KEY / GITHUB_TOKEN / OPENROUTER_API_KEY.`;
-  await postPlainDiscordChannelMessage(msg.channel_id, directReply);
+  const orchSystem = [
+    'You are the autonomous OpenClaw Orchestrator connected to Discord. The user does NOT use slash commands — you decide the right action yourself.',
+    'Available actions (choose EXACTLY ONE):',
+    '1. "direct_reply": simple greeting, casual chat, or short factual question that does not need a background sub-agent or schedule.',
+    '2. "reply_agent": message is a follow-up answer or instruction for an existing sub-agent listed below (provide targetAgentId).',
+    '3. "spawn_subagent": user wants research, deep explanation, analysis, monitoring, investigation, coding plan, or multi-step autonomous work (use inputMode="autonomous" by default).',
+    '4. "spawn_and_handoff": complex task that clearly benefits from two specialist agents collaborating (e.g., Researcher -> Summarizer/Reviewer); provide both subAgent and handoffAgent.',
+    '5. "create_cron": user wants something done periodically, scheduled, reminded, or checked every X minutes/hours (provide cron.name, cron.scheduleValue like "10m", "1h", cron.prompt).',
+    '6. "status_report": user asks about active agents, AI token usage, or crons created.',
+    'Respond ONLY with valid JSON: {"decision":"...","reason":"...","replyText":"...","targetAgentId":"...","subAgent":{"name":"...","role":"...","objective":"...","intervalSec":30,"maxSteps":4,"inputMode":"autonomous"},"handoffAgent":{"name":"...","role":"...","objective":"..."},"cron":{"name":"...","scheduleValue":"10m","prompt":"..."}}',
+  ].join('\n');
+
+  const orchUser = [
+    `Existing Sub-Agents:\n${agentDirectory}`,
+    `\nExisting Crons:\n${cronDirectory}`,
+    `\nDiscord message from ${senderName}:\n"${cleanedContent}"`,
+  ].join('\n');
+
+  const orchLlm = await runMissionCompletionWithFailover(orchTempAgent, orchSystem, orchUser);
+  let decision: OrchestratorDecision | null = null;
+
+  if (orchLlm.ok) {
+    const jsonMatch = orchLlm.text.match(/\{[\s\S]*\}/);
+    if (jsonMatch) {
+      try {
+        decision = JSON.parse(jsonMatch[0]) as OrchestratorDecision;
+      } catch {
+        decision = null;
+      }
+    }
+  }
+
+  // Deterministic fallback heuristic if LLM output wasn't valid JSON or unavailable
+  if (!decision) {
+    const scheduleHit = parseTaskFromChat(cleanedContent);
+    if (scheduleHit.isTask) {
+      decision = {
+        decision: 'create_cron',
+        reason: 'Detected periodic/schedule intent',
+        cron: {
+          name: scheduleHit.name,
+          scheduleValue: scheduleHit.scheduleValue,
+          prompt: scheduleHit.prompt || cleanedContent,
+        },
+      };
+    } else if (/\b(?:status|usage|tokens?|crons?|how many agents|what agents)\b/i.test(lower)) {
+      decision = { decision: 'status_report', reason: 'Detected status/usage/cron query' };
+    } else if (
+      /\b(?:research|investigate|analyze|compare|understand|explain|deep dive|build|monitor|track|audit|plan|summarize)\b/i.test(
+        lower
+      )
+    ) {
+      decision = {
+        decision: 'spawn_subagent',
+        reason: 'Detected multi-step research/task intent',
+        subAgent: parseDiscordSpawnValues(cleanedContent),
+      };
+    } else if (missionAgents.some((a) => a.status === 'waiting_input')) {
+      const waiting = missionAgents.find((a) => a.status === 'waiting_input')!;
+      decision = {
+        decision: 'reply_agent',
+        reason: 'Forwarding to waiting sub-agent',
+        targetAgentId: waiting.id,
+      };
+    } else {
+      decision = {
+        decision: 'direct_reply',
+        replyText: orchLlm.ok ? orchLlm.text.slice(0, 1800) : '',
+      };
+    }
+  }
+
+  // Execute the autonomous decision
+  if (decision.decision === 'status_report') {
+    const agentCrons = scheduledTasks.filter((t) => t.source === 'agent' || t.createdByAgentId);
+    const totalTokens = missionAgents.reduce((s, a) => s + (a.usage?.totalTokens || 0), 0);
+    const totalCalls = missionAgents.reduce((s, a) => s + (a.usage?.aiRequests || a.stepCount || 0), 0);
+    const report = [
+      `**OpenClaw Autonomous Status**`,
+      `• Sub-agents: **${missionAgents.length}** (${missionAgents.filter((a) => a.status === 'running').length} running, ${missionAgents.filter((a) => a.status === 'completed').length} done)`,
+      `• AI usage: **${totalTokens.toLocaleString()}** tokens across **${totalCalls}** calls`,
+      `• Crons created by agents: **${agentCrons.length}** (${scheduledTasks.length} total including system)`,
+      missionAgents.length > 0
+        ? `\n${missionAgents.slice(0, 5).map((a) => `  - **${a.name}** (\`${a.status}\`, ${a.stepCount}/${a.maxSteps} steps, ${a.usage?.totalTokens || 0} tok)`).join('\n')}`
+        : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+    await postPlainDiscordChannelMessage(msg.channel_id, report);
+    return { handled: true };
+  }
+
+  if (decision.decision === 'create_cron' && decision.cron?.name) {
+    const newCron: ScheduledTask = {
+      id: `task-agent-${Date.now().toString(36)}`,
+      name: decision.cron.name.trim().slice(0, 80),
+      scheduleType: 'interval',
+      scheduleValue: (decision.cron.scheduleValue || '15m').trim().slice(0, 24),
+      action: 'prompt_run',
+      prompt: (decision.cron.prompt || cleanedContent).trim().slice(0, 300),
+      enabled: true,
+      createdAt: new Date().toISOString(),
+      createdBy: 'OpenClaw Orchestrator',
+      createdByAgentId: 'openclaw-orchestrator',
+      source: 'agent',
+      lastResult: `Created autonomously from Discord message by ${senderName}`,
+    };
+    scheduledTasks.unshift(newCron);
+    saveMissionsStore();
+    await postPlainDiscordChannelMessage(
+      msg.channel_id,
+      `🕒 Autonomously created cron **${newCron.name}** (every \`${newCron.scheduleValue}\`, ID: \`${newCron.id}\`). Visible in Mission Control → Crons.`
+    );
+    return { handled: true };
+  }
+
+  if (decision.decision === 'reply_agent') {
+    const target =
+      missionAgents.find((a) => a.id === decision.targetAgentId) ||
+      missionAgents.find((a) => a.status === 'waiting_input') ||
+      missionAgents.find((a) => a.status === 'running') ||
+      missionAgents[0];
+    if (target) {
+      feedEntry.routedAgentId = target.id;
+      feedEntry.routedAgentName = target.name;
+      saveMissionsStore();
+      await replyToMissionAgent({
+        id: target.id,
+        message: cleanedContent,
+        source: 'discord',
+        senderName,
+        triggerNextStep: true,
+      });
+      return { handled: true, routedAgentId: target.id, routedAgentName: target.name };
+    }
+  }
+
+  if (decision.decision === 'spawn_subagent' || decision.decision === 'spawn_and_handoff') {
+    const sa = decision.subAgent || {};
+    const fallbackParsed = parseDiscordSpawnValues(cleanedContent);
+    const primaryCreated = await createSubAgentFromDiscordValues({
+      name: (sa.name || fallbackParsed.name).slice(0, 60),
+      role: (sa.role || fallbackParsed.role).slice(0, 60),
+      objective: (sa.objective || cleanedContent).slice(0, 600),
+      intervalSec: Math.max(15, Math.min(3600, Number(sa.intervalSec) || 30)),
+      maxSteps: Math.max(2, Math.min(8, Number(sa.maxSteps) || 4)),
+      inputMode: sa.inputMode || 'autonomous',
+      channelId: msg.channel_id,
+      senderName,
+      authorId: msg.author?.id || '',
+      runStepNow: true,
+    });
+    feedEntry.routedAgentId = primaryCreated.id;
+    feedEntry.routedAgentName = primaryCreated.name;
+    saveMissionsStore();
+
+    // Optional autonomous agent-to-agent handoff for complex multi-step requests
+    const handoffName = decision.handoffAgent?.name?.trim();
+    if (decision.decision === 'spawn_and_handoff' && handoffName && missionAgents.length < 12) {
+      const ha = decision.handoffAgent!;
+      const peer = await createSubAgentFromDiscordValues({
+        name: handoffName.slice(0, 60),
+        role: (ha.role || 'Peer Specialist Agent').slice(0, 60),
+        objective: (ha.objective || `Review and expand work from ${primaryCreated.name}: ${cleanedContent}`).slice(0, 600),
+        intervalSec: 30,
+        maxSteps: 3,
+        inputMode: 'autonomous',
+        channelId: msg.channel_id,
+        senderName: primaryCreated.name,
+        authorId: '',
+        runStepNow: false,
+      });
+      appendMissionMessage(primaryCreated, {
+        sender: 'agent',
+        kind: 'agent_handoff',
+        recipient: peer.name,
+        text: `Handed off output to **${peer.name}**: ${(primaryCreated.lastSummary || cleanedContent).slice(0, 400)}`,
+      });
+      appendMissionMessage(peer, {
+        sender: 'agent',
+        kind: 'agent_handoff',
+        recipient: peer.name,
+        text: `Received handoff from **${primaryCreated.name}**: ${(primaryCreated.lastSummary || cleanedContent).slice(0, 500)}`,
+      });
+      saveMissionsStore();
+      await executeMissionStep(peer.id);
+    }
+    return { handled: true, routedAgentId: primaryCreated.id, routedAgentName: primaryCreated.name };
+  }
+
+  // Default: direct concise answer in Discord
+  const directReply =
+    (decision.replyText && decision.replyText.trim()) ||
+    (orchLlm.ok
+      ? orchLlm.text.slice(0, 1850)
+      : `Received "${cleanedContent.slice(0, 100)}" in Mission Control, but no upstream model API key is reachable on the server right now.`);
+  await postPlainDiscordChannelMessage(msg.channel_id, directReply.slice(0, 1900));
   return { handled: true };
 }
 
@@ -2370,6 +2578,7 @@ function parseMissionStepOutput(rawText: string): {
   question: string;
   options: string[];
   createCron?: { name: string; scheduleValue: string; prompt?: string } | null;
+  delegate?: { targetAgentName: string; role?: string; message: string; spawnIfMissing?: boolean } | null;
 } {
   const cleaned = rawText.trim();
   const jsonMatch = cleaned.match(/\{[\s\S]*\}/);
@@ -2383,6 +2592,7 @@ function parseMissionStepOutput(rawText: string): {
         question?: string;
         options?: unknown[];
         createCron?: { name?: string; scheduleValue?: string; prompt?: string } | null;
+        delegate?: { targetAgentName?: string; role?: string; message?: string; spawnIfMissing?: boolean } | null;
       };
       const rawAction = String(parsed.action || parsed.status || '').toLowerCase();
       const action: 'progress' | 'ask_input' | 'completed' =
@@ -2404,7 +2614,16 @@ function parseMissionStepOutput(rawText: string): {
               prompt: parsed.createCron.prompt ? String(parsed.createCron.prompt).trim().slice(0, 300) : undefined,
             }
           : null;
-      return { action, summary, question, options, createCron };
+      const delegate =
+        parsed.delegate && typeof parsed.delegate === 'object' && parsed.delegate.targetAgentName && parsed.delegate.message
+          ? {
+              targetAgentName: String(parsed.delegate.targetAgentName).trim().slice(0, 60),
+              role: parsed.delegate.role ? String(parsed.delegate.role).trim().slice(0, 60) : undefined,
+              message: String(parsed.delegate.message).trim().slice(0, 500),
+              spawnIfMissing: parsed.delegate.spawnIfMissing !== false,
+            }
+          : null;
+      return { action, summary, question, options, createCron, delegate };
     } catch {
       // fall through to text heuristics
     }
@@ -2418,6 +2637,7 @@ function parseMissionStepOutput(rawText: string): {
     question: questionLine ? questionLine[1].trim() : '',
     options: [],
     createCron: null,
+    delegate: null,
   };
 }
 
@@ -2588,11 +2808,13 @@ export async function executeMissionStep(agentId: string): Promise<MissionAgent 
       : 'Work autonomously using "progress" until the objective is complete, then return "completed".';
 
     const systemPrompt = [
-      `You are "${agent.name}", a background autonomous sub-agent inside ClawMesh Mission Control.`,
+      `You are "${agent.name}", a background autonomous sub-agent inside ClawMesh Mission Control (OpenClaw architecture).`,
       `Role: ${agent.role}.`,
       `Step ${agent.stepCount + 1} of max ${agent.maxSteps}.`,
       inputGuidance,
-      `Respond ONLY with valid JSON: {"action":"progress"|"ask_input"|"completed","summary":"direct response to the user and/or actionable work completed","question":"short question if ask_input else empty string","options":["Option A","Option B"]}.`,
+      `You may optionally create a recurring cron job via "createCron":{"name":"...","scheduleValue":"15m","prompt":"..."} when recurring monitoring/reminders genuinely help.`,
+      `You may optionally collaborate with or delegate to another peer sub-agent via "delegate":{"targetAgentName":"...","role":"...","message":"...","spawnIfMissing":true} when specialized review or parallel work helps.`,
+      `Respond ONLY with valid JSON: {"action":"progress"|"ask_input"|"completed","summary":"direct response to the user and/or actionable work completed","question":"short question if ask_input else empty string","options":["Option A","Option B"],"createCron":null,"delegate":null}.`,
     ].join('\n');
 
     const userPrompt = [
@@ -2706,6 +2928,44 @@ export async function executeMissionStep(agentId: string): Promise<MissionAgent 
         kind: 'cron',
         text: `Created cron "${newCron.name}" (${newCron.scheduleValue})`,
       });
+    }
+
+    // If the agent chose to delegate / hand off to another sub-agent, record real agent-to-agent interaction
+    if (parsed.delegate?.targetAgentName && parsed.delegate.message && missionAgents.length < 12) {
+      const targetName = parsed.delegate.targetAgentName;
+      let peer = missionAgents.find(
+        (a) => a.id !== agent.id && a.name.toLowerCase() === targetName.toLowerCase()
+      );
+      if (!peer && parsed.delegate.spawnIfMissing !== false) {
+        peer = await createSubAgentFromDiscordValues({
+          name: targetName,
+          role: parsed.delegate.role || 'Peer Specialist Sub-Agent',
+          objective: parsed.delegate.message,
+          intervalSec: 30,
+          maxSteps: 3,
+          inputMode: 'autonomous',
+          channelId: agent.discordChannelId || discordBridge.defaultChannelId || '',
+          senderName: agent.name,
+          runStepNow: false,
+        });
+      }
+      if (peer) {
+        appendMissionMessage(agent, {
+          sender: 'agent',
+          kind: 'agent_handoff',
+          recipient: peer.name,
+          text: `Delegated to ${peer.name}: ${parsed.delegate.message}`,
+          modelUsed: routedModel,
+        });
+        appendMissionMessage(peer, {
+          sender: 'agent',
+          kind: 'agent_handoff',
+          recipient: peer.name,
+          text: `From ${agent.name}: ${parsed.delegate.message}`,
+        });
+        saveMissionsStore();
+        void executeMissionStep(peer.id).catch(() => {});
+      }
     }
 
     const reachedCap = agent.stepCount >= agent.maxSteps;
