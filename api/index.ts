@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { createHash, timingSafeEqual } from 'node:crypto';
+import { createHash, createPublicKey, timingSafeEqual, verify as cryptoVerify } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
@@ -1251,14 +1251,20 @@ function maskToken(token: string): string {
 
 export function getPublicDiscordBridgeStatus() {
   const token = getActiveDiscordBotToken();
+  const botId = discordBridge.botUserId;
+  const botInviteUrl = botId
+    ? `https://discord.com/oauth2/authorize?client_id=${encodeURIComponent(botId)}&scope=bot%20applications.commands&permissions=84992`
+    : '';
   return {
     hasBotToken: Boolean(token),
     envBotTokenSet: Boolean((process.env.DISCORD_BOT_TOKEN || '').trim()),
     envChannelIdSet: Boolean((process.env.DISCORD_CHANNEL_ID || '').trim()),
+    interactionsEndpointReady: Boolean((process.env.DISCORD_PUBLIC_KEY || '').trim()),
     tokenMasked: maskToken(token),
     connected: Boolean(token && (discordBridge.connected || discordBridge.gatewayStatus === 'connected')),
-    botUserId: discordBridge.botUserId,
+    botUserId: botId,
     botUsername: discordBridge.botUsername,
+    botInviteUrl,
     defaultChannelId: (discordBridge.defaultChannelId || process.env.DISCORD_CHANNEL_ID || '').trim(),
     defaultChannelName: discordBridge.defaultChannelName,
     defaultWebhookUrl: (discordBridge.defaultWebhookUrl || process.env.DISCORD_WEBHOOK_URL || '').trim(),
@@ -1608,63 +1614,67 @@ async function handleInboundDiscordMessage(msg: RawDiscordMessage): Promise<{
     ? rawContent.replace(new RegExp(`<@!?${discordBridge.botUserId}>\\s*`, 'g'), '').trim()
     : rawContent.replace(/^<@!?\d+>\s*/, '').trim();
 
-  // 1. Check if user wants to spawn a brand new sub-agent directly from Discord
-  const spawnMatch = cleanedContent.match(/^(?:!spawn|\/spawn|spawn:)\s+([\s\S]+)/i);
+  // 1. Check if user wants to spawn/create a sub-agent directly from Discord values
+  const spawnMatch = cleanedContent.match(
+    /^(?:!spawn|\/spawn|spawn\s*:|(?:please\s+)?(?:create|start|launch|new)\s+(?:a\s+)?(?:sub[-\s]?agent|subagent|sub)\s*(?:for|to|about|:)?\s*)([\s\S]+)/i
+  );
   if (spawnMatch) {
-    const objective = spawnMatch[1].trim();
-    const nowIso = new Date().toISOString();
-    const channelMeta = discordBridge.availableChannels.find((c) => c.id === msg.channel_id);
-    const channelLabel = channelMeta ? `#${channelMeta.name}` : discordBridge.defaultChannelName || '#discord-channel';
-    const newAgent: MissionAgent = {
-      id: `ma-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
-      name: objective.slice(0, 42) || `Discord Agent ${missionAgents.length + 1}`,
-      role: 'Discord-Spawned Sub-Agent',
-      objective,
-      providerId: activeRouting.primaryProvider as MissionAgent['providerId'],
-      modelId: activeRouting.primaryModel,
-      intervalSec: 30,
-      maxSteps: 8,
-      stepCount: 0,
-      inputMode: 'auto',
-      status: 'running',
-      discordWebhookUrl: discordBridge.defaultWebhookUrl || process.env.DISCORD_WEBHOOK_URL || '',
-      discordChannelId: msg.channel_id,
-      discordChannelLabel: channelLabel,
-      discordMentionUserId: msg.author?.id || '',
-      discordMessageIds: [],
-      pendingQuestion: null,
-      messages: [
-        {
-          id: `mm-init-${Date.now().toString(36)}`,
-          timestamp: nowIso,
-          sender: 'discord',
-          kind: 'input',
-          text: `${senderName} spawned this sub-agent from Discord: "${objective}"`,
-        },
-      ],
-      lastSummary: 'Spawned from Discord',
-      lastError: null,
-      lastRunAt: null,
-      nextRunAt: nowIso,
-      createdAt: nowIso,
-      updatedAt: nowIso,
-    };
-    missionAgents.unshift(newAgent);
-    feedEntry.routedAgentId = newAgent.id;
-    feedEntry.routedAgentName = newAgent.name;
+    const rawArgs = spawnMatch[1].trim();
+    const parsedSpawn = parseDiscordSpawnValues(rawArgs);
+    const created = await createSubAgentFromDiscordValues({
+      ...parsedSpawn,
+      channelId: msg.channel_id,
+      senderName,
+      authorId: msg.author?.id || '',
+      runStepNow: true,
+    });
+    feedEntry.routedAgentId = created.id;
+    feedEntry.routedAgentName = created.name;
     discordBridge.recentChannelFeed.push(feedEntry);
     saveMissionsStore();
+    return { handled: true, routedAgentId: created.id, routedAgentName: created.name };
+  }
 
-    await postPlainDiscordChannelMessage(
-      msg.channel_id,
-      `🚀 Spawned sub-agent **${newAgent.name}** (\`${newAgent.id}\`) in Mission Control. Running step 1 now...`
-    );
-    if (process.env.VERCEL) {
-      await executeMissionStep(newAgent.id);
-    } else {
-      void executeMissionStep(newAgent.id);
+  // 1b. Quick Discord-only lifecycle commands (!agents / !list / !pause / !resume)
+  if (/^(?:!agents|!list|!status|agents\s*\??|list\s+agents)$/i.test(cleanedContent)) {
+    const listText =
+      missionAgents.length === 0
+        ? 'No sub-agents yet. Type `!spawn <task>` or `create sub <task>` to launch one from Discord.'
+        : missionAgents
+            .slice(0, 8)
+            .map(
+              (a) =>
+                `• **${a.name}** (\`${a.id}\`) — **${a.status}** · step ${a.stepCount}/${a.maxSteps}${
+                  a.pendingQuestion ? `\n  ↳ Asking: _${a.pendingQuestion.question.slice(0, 120)}_` : ''
+                }`
+            )
+            .join('\n');
+    discordBridge.recentChannelFeed.push(feedEntry);
+    saveMissionsStore();
+    await postPlainDiscordChannelMessage(msg.channel_id, listText);
+    return { handled: true };
+  }
+
+  const pauseCmd = cleanedContent.match(/^!(pause|resume)\s+([^\s]+)/i);
+  if (pauseCmd) {
+    const verb = pauseCmd[1].toLowerCase();
+    const q = pauseCmd[2].trim().toLowerCase();
+    const found =
+      missionAgents.find((a) => a.id.toLowerCase() === q) ||
+      missionAgents.find((a) => a.name.toLowerCase().includes(q));
+    if (found) {
+      found.status = verb === 'pause' ? 'paused' : 'running';
+      found.nextRunAt = verb === 'resume' ? new Date().toISOString() : null;
+      saveMissionsStore();
+      await postPlainDiscordChannelMessage(
+        msg.channel_id,
+        `${verb === 'pause' ? '⏸️ Paused' : '▶️ Resumed'} **${found.name}** (\`${found.id}\`).`
+      );
+      if (verb === 'resume') {
+        await executeMissionStep(found.id);
+      }
+      return { handled: true, routedAgentId: found.id, routedAgentName: found.name };
     }
-    return { handled: true, routedAgentId: newAgent.id, routedAgentName: newAgent.name };
   }
 
   // 2. Find target sub-agent in Mission Control
@@ -1970,7 +1980,6 @@ export async function connectDiscordBot(params: {
       discordBridge.defaultChannelId = chosenId;
       const matched = channels.find((c) => c.id === chosenId);
       discordBridge.defaultChannelName = matched ? `#${matched.name}` : `#${chosenId.slice(-4)}`;
-      // Backfill any unlinked sub-agents so they receive messages from this channel
       for (const a of missionAgents) {
         if (!a.discordChannelId) {
           a.discordChannelId = chosenId;
@@ -1979,10 +1988,61 @@ export async function connectDiscordBot(params: {
       }
     }
 
+    if (channels.length === 0) {
+      discordBridge.gatewayError = `Bot @${me.username} is valid, but it is NOT in any Discord server yet. Click "Invite Bot to Server" in Mission Control to add it to your server, then click Sync Discord.`;
+    } else {
+      discordBridge.gatewayError = null;
+    }
+
+    // Best-effort register Discord slash commands (/spawn, /reply, /agents, /ask)
+    void timedFetch(
+      `https://discord.com/api/v10/applications/${me.id}/commands`,
+      {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bot ${candidateToken}`,
+        },
+        body: JSON.stringify([
+          {
+            name: 'spawn',
+            description: 'Create & start a background sub-agent in Mission Control',
+            options: [
+              { name: 'objective', description: 'What the sub-agent should do', type: 3, required: true },
+              { name: 'name', description: 'Optional sub-agent name', type: 3, required: false },
+              { name: 'mode', description: 'auto, every_step, or autonomous', type: 3, required: false },
+            ],
+          },
+          {
+            name: 'reply',
+            description: 'Send input to the waiting or active sub-agent',
+            options: [
+              { name: 'message', description: 'Your input or instruction', type: 3, required: true },
+              { name: 'agent', description: 'Optional agent ID or name', type: 3, required: false },
+            ],
+          },
+          {
+            name: 'agents',
+            description: 'List active sub-agents and status',
+          },
+          {
+            name: 'ask',
+            description: 'Ask OpenClaw Gateway directly in Discord',
+            options: [
+              { name: 'prompt', description: 'Your question or prompt', type: 3, required: true },
+            ],
+          },
+        ]),
+      },
+      6000
+    ).catch(() => {
+      // Non-fatal
+    });
+
     saveMissionsStore();
     restartDiscordGatewayLoop();
 
-    if (chosenId) {
+    if (chosenId && channels.length > 0) {
       await syncDiscordChannelMessages(true);
     }
 
@@ -1996,6 +2056,142 @@ export async function connectDiscordBot(params: {
       discordBridge: getPublicDiscordBridgeStatus(),
     };
   }
+}
+
+function parseDiscordSpawnValues(raw: string): {
+  name: string;
+  role: string;
+  objective: string;
+  intervalSec: number;
+  maxSteps: number;
+  inputMode: MissionInputMode;
+} {
+  let working = raw.trim();
+  let name = '';
+  let role = 'Discord Sub-Agent';
+  let intervalSec = 30;
+  let maxSteps = 6;
+  let inputMode: MissionInputMode = 'auto';
+
+  const nameMatch = working.match(/(?:^|\s)name\s*[:=]\s*["']?([^"'\n,;]+)["']?/i);
+  if (nameMatch) {
+    name = nameMatch[1].trim().slice(0, 60);
+    working = working.replace(nameMatch[0], ' ').trim();
+  }
+
+  const roleMatch = working.match(/(?:^|\s)role\s*[:=]\s*["']?([^"'\n,;]+)["']?/i);
+  if (roleMatch) {
+    role = roleMatch[1].trim().slice(0, 80);
+    working = working.replace(roleMatch[0], ' ').trim();
+  }
+
+  const secMatch = working.match(/\bevery\s+(\d+)\s*(?:s|sec|secs|second|seconds)\b/i);
+  const minMatch = working.match(/\bevery\s+(\d+)\s*(?:m|min|mins|minute|minutes)\b/i);
+  if (secMatch) {
+    intervalSec = Math.max(10, Math.min(3600, Number(secMatch[1]) || 30));
+    working = working.replace(secMatch[0], ' ').trim();
+  } else if (minMatch) {
+    intervalSec = Math.max(15, Math.min(3600, (Number(minMatch[1]) || 1) * 60));
+    working = working.replace(minMatch[0], ' ').trim();
+  }
+
+  const stepsMatch = working.match(/\b(\d+)\s+steps?\b/i);
+  if (stepsMatch) {
+    maxSteps = Math.max(1, Math.min(50, Number(stepsMatch[1]) || 6));
+    working = working.replace(stepsMatch[0], ' ').trim();
+  }
+
+  if (/\b(?:every\s+step|interactive|ask\s+me)\b/i.test(working)) {
+    inputMode = 'every_step';
+  } else if (/\bautonomous\b/i.test(working)) {
+    inputMode = 'autonomous';
+  }
+
+  const objective = working.replace(/\s{2,}/g, ' ').trim() || raw.trim();
+  if (!name) {
+    const words = objective.split(/\s+/).slice(0, 5).join(' ');
+    name = words.slice(0, 42) || `Discord Agent ${missionAgents.length + 1}`;
+  }
+
+  return { name, role, objective, intervalSec, maxSteps, inputMode };
+}
+
+async function createSubAgentFromDiscordValues(params: {
+  name: string;
+  role: string;
+  objective: string;
+  intervalSec: number;
+  maxSteps: number;
+  inputMode: MissionInputMode;
+  channelId: string;
+  senderName: string;
+  authorId?: string;
+  runStepNow?: boolean;
+}): Promise<MissionAgent> {
+  loadMissionsStore(true);
+  const nowIso = new Date().toISOString();
+  const channelMeta = discordBridge.availableChannels.find((c) => c.id === params.channelId);
+  const channelLabel = channelMeta
+    ? `#${channelMeta.name}`
+    : discordBridge.defaultChannelName || '#discord-channel';
+
+  const newAgent: MissionAgent = {
+    id: `ma-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+    name: params.name,
+    role: params.role,
+    objective: params.objective,
+    providerId: activeRouting.primaryProvider as MissionAgent['providerId'],
+    modelId: activeRouting.primaryModel,
+    intervalSec: params.intervalSec,
+    maxSteps: params.maxSteps,
+    stepCount: 0,
+    inputMode: params.inputMode,
+    status: 'running',
+    discordWebhookUrl: discordBridge.defaultWebhookUrl || process.env.DISCORD_WEBHOOK_URL || '',
+    discordChannelId: params.channelId,
+    discordChannelLabel: channelLabel,
+    discordMentionUserId: params.authorId || '',
+    discordMessageIds: [],
+    pendingQuestion: null,
+    messages: [
+      {
+        id: `mm-init-${Date.now().toString(36)}`,
+        timestamp: nowIso,
+        sender: 'discord',
+        kind: 'input',
+        text: `${params.senderName} created sub-agent from Discord: "${params.objective}"`,
+      },
+    ],
+    lastSummary: 'Spawned from Discord',
+    lastError: null,
+    lastRunAt: null,
+    nextRunAt: nowIso,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+
+  missionAgents.unshift(newAgent);
+  saveMissionsStore();
+
+  await dispatchMissionToDiscord(newAgent, {
+    title: `🚀 Created Sub-Agent: ${newAgent.name}`,
+    description: `**Role:** ${newAgent.role}\n**Objective:** ${newAgent.objective}`,
+    color: 0x10b981,
+    fields: [
+      { name: 'Agent ID', value: `\`${newAgent.id}\``, inline: true },
+      { name: 'Cadence', value: `${newAgent.intervalSec}s · ${newAgent.maxSteps} steps`, inline: true },
+    ],
+    plainText: `🚀 Created **${newAgent.name}** (\`${newAgent.id}\`) from Discord. Starting now...`,
+  });
+
+  if (params.runStepNow !== false) {
+    if (process.env.VERCEL) {
+      await executeMissionStep(newAgent.id);
+    } else {
+      void executeMissionStep(newAgent.id);
+    }
+  }
+  return newAgent;
 }
 
 // Persistent Discord Gateway WebSocket client (active in Node / Express server)
@@ -3935,21 +4131,13 @@ function sendJson(res: ServerResponse, statusCode: number, data: unknown, extraH
   res.end(JSON.stringify(data));
 }
 
-async function readJsonBody(req: ApiRequest): Promise<Record<string, unknown>> {
+async function readRawTextBody(req: ApiRequest): Promise<string> {
   if (req.body !== undefined) {
-    if (typeof req.body === 'string') {
-      try {
-        const parsed = JSON.parse(req.body);
-        return typeof parsed === 'object' && parsed !== null ? (parsed as Record<string, unknown>) : {};
-      } catch {
-        return {};
-      }
-    }
-    if (typeof req.body === 'object' && req.body !== null) {
-      return req.body as Record<string, unknown>;
-    }
+    if (typeof req.body === 'string') return req.body;
+    if (Buffer.isBuffer(req.body)) return req.body.toString('utf8');
+    if (typeof req.body === 'object' && req.body !== null) return JSON.stringify(req.body);
   }
-  if (req.readableEnded) return {};
+  if (req.readableEnded) return '';
   const chunks: Buffer[] = [];
   let total = 0;
   for await (const chunk of req) {
@@ -3958,7 +4146,11 @@ async function readJsonBody(req: ApiRequest): Promise<Record<string, unknown>> {
     if (total > 4 * 1024 * 1024) break;
     chunks.push(buf);
   }
-  const raw = Buffer.concat(chunks).toString('utf8').trim();
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+async function readJsonBody(req: ApiRequest): Promise<Record<string, unknown>> {
+  const raw = (await readRawTextBody(req)).trim();
   if (!raw) return {};
   try {
     const parsed = JSON.parse(raw);
@@ -4561,6 +4753,175 @@ export async function handleApiRequest(req: ApiRequest, res: ServerResponse, pat
         fields: body.fields,
       });
       sendJson(res, result.ok ? 200 : 400, result);
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/discord/interactions') {
+      const rawBody = await readRawTextBody(req);
+      const sigRaw = req.headers['x-signature-ed25519'];
+      const tsRaw = req.headers['x-signature-timestamp'];
+      const signature = (Array.isArray(sigRaw) ? sigRaw[0] : sigRaw || '').trim();
+      const timestamp = (Array.isArray(tsRaw) ? tsRaw[0] : tsRaw || '').trim();
+      const publicKeyHex = (process.env.DISCORD_PUBLIC_KEY || '').trim();
+
+      if (!publicKeyHex || !signature || !timestamp) {
+        sendJson(res, 401, { error: 'Missing Discord interaction signature or DISCORD_PUBLIC_KEY.' });
+        return;
+      }
+
+      try {
+        const spkiPrefix = Buffer.from('302a300506032b6570032100', 'hex');
+        const key = createPublicKey({
+          key: Buffer.concat([spkiPrefix, Buffer.from(publicKeyHex, 'hex')]),
+          format: 'der',
+          type: 'spki',
+        });
+        const isValid = cryptoVerify(
+          null,
+          Buffer.from(timestamp + rawBody),
+          key,
+          Buffer.from(signature, 'hex')
+        );
+        if (!isValid) {
+          sendJson(res, 401, { error: 'Invalid Discord interaction signature.' });
+          return;
+        }
+      } catch {
+        sendJson(res, 401, { error: 'Invalid Discord interaction public key or signature.' });
+        return;
+      }
+
+      const interaction = JSON.parse(rawBody || '{}') as {
+        type?: number;
+        channel_id?: string;
+        member?: { user?: { id?: string; username?: string } };
+        user?: { id?: string; username?: string };
+        data?: {
+          name?: string;
+          options?: Array<{ name: string; value: string }>;
+        };
+      };
+
+      // PING verification from Discord Developer Portal
+      if (interaction.type === 1) {
+        sendJson(res, 200, { type: 1 });
+        return;
+      }
+
+      if (interaction.type === 2 && interaction.data?.name) {
+        const cmd = interaction.data.name;
+        const opts = new Map((interaction.data.options || []).map((o) => [o.name, String(o.value || '')]));
+        const sender = interaction.member?.user?.username || interaction.user?.username || 'Discord User';
+        const authorId = interaction.member?.user?.id || interaction.user?.id || '';
+        const chId = interaction.channel_id || discordBridge.defaultChannelId || '';
+
+        if (cmd === 'agents') {
+          loadMissionsStore(true);
+          const text =
+            missionAgents.length === 0
+              ? 'No sub-agents yet. Run `/spawn` to create one!'
+              : missionAgents
+                  .slice(0, 6)
+                  .map((a) => `• **${a.name}** (\`${a.id}\`) — ${a.status} (${a.stepCount}/${a.maxSteps})`)
+                  .join('\n');
+          sendJson(res, 200, { type: 4, data: { content: text } });
+          return;
+        }
+
+        if (cmd === 'spawn') {
+          const obj = (opts.get('objective') || '').trim();
+          const parsedSpawn = parseDiscordSpawnValues(obj);
+          if (opts.get('name')) parsedSpawn.name = opts.get('name')!.slice(0, 60);
+          const modeOpt = opts.get('mode');
+          if (modeOpt === 'every_step' || modeOpt === 'autonomous' || modeOpt === 'auto') {
+            parsedSpawn.inputMode = modeOpt;
+          }
+          const created = await createSubAgentFromDiscordValues({
+            ...parsedSpawn,
+            channelId: chId,
+            senderName: sender,
+            authorId,
+            runStepNow: true,
+          });
+          sendJson(res, 200, {
+            type: 4,
+            data: {
+              content: `🚀 Created sub-agent **${created.name}** (\`${created.id}\`).\nLatest update: ${created.lastSummary}`,
+            },
+          });
+          return;
+        }
+
+        if (cmd === 'reply') {
+          const msgText = (opts.get('message') || '').trim();
+          const target =
+            opts.get('agent') ||
+            missionAgents.find((a) => a.status === 'waiting_input')?.id ||
+            missionAgents.find((a) => a.status === 'running')?.id ||
+            missionAgents[0]?.id ||
+            '';
+          if (!target) {
+            sendJson(res, 200, { type: 4, data: { content: 'No active sub-agent found. Use `/spawn` first!' } });
+            return;
+          }
+          const r = await replyToMissionAgent({
+            id: target,
+            message: msgText,
+            source: 'discord',
+            senderName: sender,
+            triggerNextStep: true,
+          });
+          sendJson(res, 200, {
+            type: 4,
+            data: {
+              content: r.ok
+                ? `Delivered to **${r.agent?.name}**: ${r.agent?.lastSummary}`
+                : r.error || 'Failed to reply.',
+            },
+          });
+          return;
+        }
+
+        if (cmd === 'ask') {
+          const prompt = (opts.get('prompt') || '').trim();
+          const direct = await runMissionCompletionWithFailover(
+            {
+              id: 'slash-ask',
+              name: 'OpenClaw',
+              role: 'Discord Assistant',
+              objective: prompt,
+              providerId: activeRouting.primaryProvider as MissionAgent['providerId'],
+              modelId: activeRouting.primaryModel,
+              intervalSec: 30,
+              maxSteps: 1,
+              stepCount: 0,
+              inputMode: 'autonomous',
+              status: 'running',
+              discordWebhookUrl: '',
+              discordChannelId: chId,
+              discordChannelLabel: '#general',
+              discordMentionUserId: '',
+              pendingQuestion: null,
+              messages: [],
+              lastSummary: '',
+              lastError: null,
+              lastRunAt: null,
+              nextRunAt: null,
+              createdAt: '',
+              updatedAt: '',
+            },
+            'You are OpenClaw assistant in Discord. Reply clearly and concisely.',
+            prompt
+          );
+          sendJson(res, 200, {
+            type: 4,
+            data: { content: direct.ok ? direct.text.slice(0, 1900) : direct.error || 'Model unavailable' },
+          });
+          return;
+        }
+      }
+
+      sendJson(res, 200, { type: 4, data: { content: 'Unknown command.' } });
       return;
     }
 

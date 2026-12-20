@@ -7,6 +7,7 @@ import {
   ChevronDown,
   ChevronUp,
   Copy,
+  ExternalLink,
   Link2,
   MessageSquare,
   Pause,
@@ -50,10 +51,12 @@ interface DiscordBridgePublic {
   hasBotToken: boolean;
   envBotTokenSet: boolean;
   envChannelIdSet: boolean;
+  interactionsEndpointReady?: boolean;
   tokenMasked: string;
   connected: boolean;
   botUserId: string;
   botUsername: string;
+  botInviteUrl?: string;
   defaultChannelId: string;
   defaultChannelName: string;
   defaultWebhookUrl: string;
@@ -183,10 +186,12 @@ export function MissionController({
     hasBotToken: false,
     envBotTokenSet: false,
     envChannelIdSet: false,
+    interactionsEndpointReady: false,
     tokenMasked: '',
     connected: false,
     botUserId: '',
     botUsername: '',
+    botInviteUrl: '',
     defaultChannelId: '',
     defaultChannelName: '',
     defaultWebhookUrl: '',
@@ -778,19 +783,50 @@ export function MissionController({
         </div>
       </div>
 
-      {/* Warning if Discord rejected Message Content Intent or Gateway */}
-      {(discordBridge.gatewayError || discordBridge.messageContentWarning) && (
-        <div className="bg-amber-50/80 border border-amber-200 rounded-xl px-4 py-3 flex items-start gap-2.5 text-xs text-amber-900">
-          <AlertTriangle className="w-4 h-4 text-amber-700 mt-0.5 shrink-0" />
-          <div className="space-y-0.5">
-            <p className="font-semibold">
-              {discordBridge.gatewayError ||
-                'Discord returned an empty message body.'}
-            </p>
-            <p className="text-amber-800">
-              In Discord Developer Portal → your App → Bot → Privileged Gateway Intents, toggle ON <strong>Message Content Intent</strong> so text typed in Discord is readable by the bot.
-            </p>
+      {/* Warning if Bot is not invited to server, or Discord rejected Message Content Intent / Gateway */}
+      {(discordBridge.gatewayError ||
+        discordBridge.messageContentWarning ||
+        (discordBridge.hasBotToken && discordBridge.availableChannels.length === 0)) && (
+        <div className="bg-amber-50/80 border border-amber-200 rounded-xl px-4 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-amber-950">
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle className="w-4 h-4 text-amber-700 mt-0.5 shrink-0" />
+            <div className="space-y-1">
+              <p className="font-semibold">
+                {discordBridge.availableChannels.length === 0 && discordBridge.botInviteUrl
+                  ? `Bot @${discordBridge.botUsername || discordBridge.botUserId} is authenticated, but has not been invited to your Discord server yet.`
+                  : discordBridge.gatewayError ||
+                    'Discord returned an empty message body.'}
+              </p>
+              <p className="text-amber-900">
+                {discordBridge.availableChannels.length === 0 && discordBridge.botInviteUrl
+                  ? 'Invite the bot into your Discord server so it can read #general and auto-create sub-agents from your Discord messages, and enable Message Content Intent in Discord Developer Portal → App → Bot.'
+                  : 'In Discord Developer Portal → your App → Bot → Privileged Gateway Intents, toggle ON Message Content Intent so text typed in Discord is readable by the bot.'}
+              </p>
+            </div>
           </div>
+
+          {discordBridge.botInviteUrl && (
+            <div className="flex items-center gap-2 shrink-0 pl-6 sm:pl-0">
+              <a
+                href={discordBridge.botInviteUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg bg-slate-900 text-white hover:bg-slate-800 transition-colors whitespace-nowrap"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+                Invite Bot to Server
+              </a>
+              <button
+                type="button"
+                onClick={() => void handleSyncDiscordNow()}
+                disabled={syncingDiscord}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-amber-300 bg-white text-amber-950 hover:bg-amber-100/60 disabled:opacity-60 transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${syncingDiscord ? 'animate-spin' : ''}`} />
+                Re-check
+              </button>
+            </div>
+          )}
         </div>
       )}
 
@@ -829,15 +865,26 @@ export function MissionController({
               </p>
             </div>
             {discordBridge.hasBotToken && (
-              <div className="flex items-center gap-3 shrink-0">
+              <div className="flex flex-wrap items-center gap-2.5 shrink-0">
                 <span className="text-xs font-mono text-slate-600">
                   Token: {discordBridge.tokenMasked}
                 </span>
+                {discordBridge.botInviteUrl && (
+                  <a
+                    href={discordBridge.botInviteUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    Invite Bot
+                  </a>
+                )}
                 <button
                   type="button"
                   onClick={() => void handleDisconnectDiscordBot()}
                   disabled={connectingBridge}
-                  className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium rounded-lg border border-red-200 text-red-700 hover:bg-red-50 cursor-pointer"
+                  className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium rounded-lg border border-red-200 text-red-700 hover:bg-red-50 cursor-pointer whitespace-nowrap"
                 >
                   <Unplug className="w-3.5 h-3.5" />
                   Disconnect
@@ -918,14 +965,42 @@ export function MissionController({
             </label>
           </div>
 
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
-            <p className="text-xs text-slate-500">
-              Type directly in the Discord channel to talk with the active sub-agent (or <code className="font-mono text-slate-700">!spawn &lt;task&gt;</code> to launch one). On Vercel serverless, keep Mission Control open or trigger <code className="font-mono text-slate-700">/api/missions/discord/sync</code> to pull Discord replies.
-            </p>
+          <div className="pt-2 border-t border-slate-100 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            <div className="space-y-1 text-xs text-slate-600">
+              <p>
+                In Discord, create a sub-agent naturally with{' '}
+                <code className="font-mono text-slate-800">create sub &lt;task&gt; every 30s 5 steps</code> or{' '}
+                <code className="font-mono text-slate-800">!spawn &lt;task&gt;</code>, list with{' '}
+                <code className="font-mono text-slate-800">!agents</code>, or reply directly in chat.
+              </p>
+              <div className="flex flex-wrap items-center gap-2 text-slate-500">
+                <span>
+                  Slash commands ({discordBridge.interactionsEndpointReady ? 'DISCORD_PUBLIC_KEY set' : 'set DISCORD_PUBLIC_KEY in Vercel for zero-polling /spawn'}):
+                </span>
+                <code className="font-mono text-slate-800 bg-slate-100 px-2 py-0.5 rounded">
+                  {typeof window !== 'undefined' ? `${window.location.origin}/api/discord/interactions` : '/api/discord/interactions'}
+                </code>
+                <button
+                  type="button"
+                  onClick={() =>
+                    handleCopy(
+                      typeof window !== 'undefined'
+                        ? `${window.location.origin}/api/discord/interactions`
+                        : '/api/discord/interactions',
+                      'interactions-url'
+                    )
+                  }
+                  className="inline-flex items-center gap-1 text-xs font-medium text-slate-700 hover:text-slate-900 underline cursor-pointer"
+                >
+                  {copiedId === 'interactions-url' ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3" />}
+                  {copiedId === 'interactions-url' ? 'Copied' : 'Copy URL'}
+                </button>
+              </div>
+            </div>
             <button
               type="submit"
               disabled={connectingBridge}
-              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-slate-900 text-white hover:bg-slate-800 disabled:opacity-60 cursor-pointer shrink-0"
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-slate-900 text-white hover:bg-slate-800 disabled:opacity-60 cursor-pointer shrink-0 whitespace-nowrap"
             >
               <Link2 className="w-3.5 h-3.5" />
               {connectingBridge
